@@ -138,11 +138,17 @@ Navigo's identity comes straight from the product: a **map-pin symbol** with an 
 
 <img src="docs/branding/identity/logo-and-symbol.png" alt="The Navigo logo on deep space and on light surfaces, the pin symbol, and the flight-route pattern" width="100%" />
 
-<img src="docs/branding/identity/colors.png" alt="Navigo colour palette: Deep Space, Cockpit Surface, Sky Signal, Runway Blue, Gold Leaf, Amber Glow, Clearance Green and Instrument Grey" width="100%" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/identity/colors-dark.webp" />
+  <img src="docs/readme/identity/colors-light.webp" alt="Navigo colour tokens for the current theme: canvas, surface, raised, ink, muted, Sky Signal, Runway Blue, gold or amber, Amber Glow, Clearance Green, alert and the route gradient" width="100%" />
+</picture>
 
-<img src="docs/branding/identity/typography.png" alt="Navigo typography: Unbounded for display, Manrope for headlines and interface, JetBrains Mono for flight data" width="100%" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/identity/typography-dark.webp" />
+  <img src="docs/readme/identity/typography-light.webp" alt="Navigo typography: Unbounded for display, Manrope for headlines and interface, JetBrains Mono for flight data" width="100%" />
+</picture>
 
-<p><sub>Colours come from <code>app/globals.css</code>. Three typefaces, loaded locally: <b>Unbounded</b> for display, <b>Manrope</b> for headlines and interface text, and <b>JetBrains Mono</b> for departure boards, PNRs and seat numbers.</sub></p>
+<p><sub>Colours come from <code>app/globals.css</code>: the night tokens live in <code>:root</code> and the day tokens in <code>[data-theme="light"]</code>, under the same names, so each picture above shows the palette for the theme you are reading in. Three typefaces, loaded locally: <b>Unbounded</b> for display, <b>Manrope</b> for headlines and interface text, and <b>JetBrains Mono</b> for departure boards, PNRs and seat numbers.</sub></p>
 
 <br />
 
@@ -484,7 +490,10 @@ flowchart LR
 <a name="payments"></a>
 **Payments.** The confirm route runs in **sandbox** mode by default. With `PAYMENT_GATEWAY_MODE=live` and `RAZORPAY_KEY_SECRET` set, it requires a Razorpay payment ID, order ID and signature, and verifies the signature with HMAC-SHA256 on the server. No Razorpay checkout widget is wired into the client yet.
 
-<img src="docs/branding/diagrams/navigo-booking-workflow.svg" alt="Booking workflow: eight steps with their API routes and status changes" width="100%" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/diagrams/booking-workflow-dark.webp" />
+  <img src="docs/readme/diagrams/booking-workflow-light.webp" alt="Booking workflow: Search, Pick a cabin, Travellers, Seats, Extras, Payment, Confirmation, Check-in and gate, with the API route each step calls and how booking, hold and check-in status change" width="100%" />
+</picture>
 
 <details>
 <summary><b>API route handlers</b></summary>
