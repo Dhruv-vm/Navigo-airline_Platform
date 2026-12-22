@@ -146,13 +146,24 @@ function BoardingPass({ sel }: { sel: Selection }) {
   )
 }
 
+// Kept for the whole visit: going from login to signup (or back) shows the board at once, no second fetch.
+let boardRoutes: Route[] | null = null
+let boardLoad: Promise<Route[]> | null = null
+function loadBoard(): Promise<Route[]> {
+  boardLoad ??= fetch("/api/explore")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => (boardRoutes = (d?.routes ?? []).slice(0, 6) as Route[]))
+    .catch(() => { boardLoad = null; return [] as Route[] })
+  return boardLoad
+}
+
 /** For anyone who opens login directly: a live departures board of real routes and fares. */
 function DeparturesBoard() {
-  const [routes, setRoutes] = useState<Route[] | null>(null)
+  const [routes, setRoutes] = useState<Route[] | null>(boardRoutes)
   const [now, setNow] = useState<Date | null>(null)
   const { ref, tilt, handlers } = useTilt()
   useEffect(() => {
-    fetch("/api/explore").then((r) => (r.ok ? r.json() : null)).then((d) => setRoutes((d?.routes ?? []).slice(0, 6))).catch(() => setRoutes([]))
+    if (!boardRoutes) loadBoard().then(setRoutes)
     const tick = () => setNow(new Date())
     const first = setTimeout(tick, 0)
     const id = setInterval(tick, 1000)
@@ -172,7 +183,7 @@ function DeparturesBoard() {
           {(routes ?? Array.from({ length: 5 }, () => null)).map((r, i) => r ? (
             <li key={r.origin + r.destination}>
               <Link href={`/flights?${new URLSearchParams({ origin: r.origin, destination: r.destination, ...(r.date ? { depart: r.date } : {}), pax: "1", mode: "oneway" })}`} className="group grid grid-cols-[150px_1fr_70px_80px] items-center gap-x-4 rounded-xl bg-white/[0.04] px-3 py-2.5 transition-colors hover:bg-white/[0.1]">
-                <Flap tile text={`${r.origin} ${r.destination}`} delay={i * 180} className="text-[15px] font-bold" />
+                <Flap tile text={`${r.origin} ${r.destination}`} delay={i * 80} stagger={45} className="text-[15px] font-bold" />
                 <span className="truncate text-[14px] text-slate-300">{cityName(r.destination)}</span>
                 <span className="num text-[13px] text-slate-400">{r.date ? formatDate(r.date, { day: "numeric", month: "short" }) : "—"}</span>
                 <span className="num text-right font-board text-[16px] font-bold text-amber-glow transition-transform group-hover:-translate-x-1">{inr(r.price)}</span>

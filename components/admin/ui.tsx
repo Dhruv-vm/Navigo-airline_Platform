@@ -31,10 +31,11 @@ export function Stats({ items }: { items: { label: string; value: string | numbe
   return (
     <dl className="grid grid-cols-2 gap-4 lg:grid-cols-[repeat(var(--n),minmax(0,1fr))]" style={{ ["--n" as string]: items.length }}>
       {items.map((i, k) => (
-        <div key={i.label} className="panel rise relative min-w-0 overflow-hidden !rounded-[20px] p-5 sm:p-6" style={{ animationDelay: `${k * 50}ms` }}>
-          <dt className="flex items-center justify-between gap-2 text-[13px] font-semibold text-muted"><span className="truncate">{i.label}</span>{i.icon && <span className="text-muted [&>svg]:h-4 [&>svg]:w-4">{i.icon}</span>}</dt>
-          <dd className={`num mt-3 truncate font-brand text-[26px] font-bold leading-none sm:text-[32px] ${i.tone ?? "text-white"}`}>{i.value}</dd>
-          {i.note && <dd className="mt-2.5 truncate text-[13px] text-muted">{i.note}</dd>}
+        <div key={i.label} className="panel rise relative min-w-0 overflow-hidden !rounded-[20px] p-5 [container-type:inline-size] sm:p-6" style={{ animationDelay: `${k * 50}ms` }}>
+          <dt className="flex items-start justify-between gap-2 text-[13px] font-semibold leading-snug text-muted"><span>{i.label}</span>{i.icon && <span className="mt-0.5 shrink-0 text-muted [&>svg]:h-4 [&>svg]:w-4">{i.icon}</span>}</dt>
+          {/* The figure scales to the tile's width (₹1,33,265 fits a narrow tile) instead of ending in "…". */}
+          <dd title={String(i.value)} className={`num mt-3 whitespace-nowrap font-brand font-bold leading-none ${i.tone ?? "text-white"}`} style={{ fontSize: `clamp(16px, calc(100cqw / ${Math.max(3, String(i.value).length) * 0.68}), 32px)` }}>{i.value}</dd>
+          {i.note && <dd className="mt-2.5 text-[13px] leading-snug text-muted">{i.note}</dd>}
         </div>
       ))}
     </dl>
