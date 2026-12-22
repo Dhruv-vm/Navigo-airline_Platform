@@ -1,176 +1,56 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
-import { recordAdminAuditLog, getAdminFromRequest } from "@/lib/admin-auth"
-import { deriveFlightNumber } from "@/app/checkout/payment/bookingUtils"
+import { query } from "@/lib/db"
+import { adminRoute, AdminError, audit } from "@/lib/admin-auth"
+import { deriveFlightNumber } from "@/lib/flight-utils"
 
-export async function GET(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
-  }
+const leg = (alias: string) => `(select jsonb_build_object('id', i.id, 'airline', f.airline, 'flightId', f.id, 'flightNumber', f.flight_number,
+  'origin', f.origin, 'destination', f.destination, 'travelDate', i.travel_date, 'departureTime', f.departure_time, 'arrivalTime', f.arrival_time, 'gate', i.gate, 'status', i.status)
+  from flight_instances i join flights f on f.id = i.flight_id where i.id = b.${alias})`
 
-  try {
-    const { searchParams } = new URL(req.url)
-    const status = searchParams.get("status")
-    const search = searchParams.get("q")
+// GET ?status=&q=&page= ; drafts (unfinished checkouts) are hidden unless status=draft
+export const GET = adminRoute("bookings", async (req) => {
+  const p = new URL(req.url).searchParams
+  const size = 25
+  const page = Math.max(1, Number(p.get("page")) || 1)
+  const status = p.get("status")
+  const q = (p.get("q") || "").trim().slice(0, 60)
+  const args = [status && status !== "ALL" ? status : null, q ? `%${q.replace(/[%_\\]/g, "\\$&")}%` : null]
+  const where = `($1::text is null and b.status <> 'draft' or b.status = $1) and ($2::text is null or b.pnr ilike $2 or b.contact_email ilike $2
+      or exists (select 1 from booking_passengers x where x.booking_id = b.id and (x.first_name || ' ' || x.last_name) ilike $2))`
+  const [rows, [{ n }]] = await Promise.all([
+    query(
+      `select b.*, ${leg("depart_flight_instance_id")} depart, ${leg("return_flight_instance_id")} ret,
+         (select coalesce(jsonb_agg(jsonb_build_object('id', x.id, 'name', concat_ws(' ', x.title, x.first_name, x.last_name), 'type', x.passenger_type, 'primary', x.is_primary_contact,
+            'seats', (select coalesce(jsonb_agg(jsonb_build_object('seat', s.seat_number, 'cabin', s.cabin_class, 'leg', s.flight_instance_id)), '[]') from booking_seats s where s.passenger_id = x.id),
+            'checkins', (select coalesce(jsonb_agg(jsonb_build_object('leg', c.flight_instance_id, 'method', c.method, 'status', c.status)), '[]') from smart_checkins c where c.passenger_id = x.id)
+          ) order by x.passenger_index), '[]') from booking_passengers x where x.booking_id = b.id) passengers,
+         (select coalesce(jsonb_agg(jsonb_build_object('title', a.title, 'variant', a.variant, 'price', a.price)), '[]') from booking_addons a where a.booking_id = b.id) addons
+       from bookings b where ${where} order by coalesce(b.paid_at, b.created_at) desc limit ${size} offset ${(page - 1) * size}`, args),
+    query<{ n: number }>(`select count(*)::int n from bookings b where ${where}`, args),
+  ])
+  const num = (l: { flightNumber?: string; airline: string; flightId: string } | null) => l && { ...l, flightNumber: l.flightNumber || deriveFlightNumber(l.airline, l.flightId) }
+  return NextResponse.json({
+    total: n, page, pages: Math.max(1, Math.ceil(n / size)),
+    bookings: rows.map((b) => ({
+      id: b.id, pnr: b.pnr, status: b.status, email: b.contact_email, mobile: b.contact_mobile, passengerCount: b.passenger_count,
+      baseFare: b.base_fare, taxesAndFees: b.taxes_and_fees, seatPrice: b.seat_selection_price, totalPaid: b.paid_amount, paymentMethod: b.payment_method,
+      paidAt: b.paid_at, createdAt: b.created_at, legs: [num(b.depart), num(b.ret)].filter(Boolean), passengers: b.passengers, addons: b.addons,
+    })),
+  })
+})
 
-    let query = supabase
-      .from("bookings")
-      .select(`
-        id,
-        pnr,
-        status,
-        contact_email,
-        contact_mobile,
-        passenger_count,
-        base_fare,
-        taxes_and_fees,
-        seat_selection_price,
-        meals_price,
-        total_price,
-        paid_amount,
-        payment_method,
-        paid_at,
-        created_at,
-        depart_flight_instance_id,
-        return_flight_instance_id,
-        booking_passengers(id, title, first_name, last_name, email, mobile, passenger_type, gender, date_of_birth, frequent_flyer),
-        booking_seats(seat_number, cabin_class, price)
-      `)
-      .order("created_at", { ascending: false })
+const NEXT: Record<string, string[]> = { confirmed: ["cancelled", "refunded"], cancelled: ["refunded"] }
 
-    if (status && status !== "ALL") {
-      query = query.eq("status", status)
-    }
-
-    const { data: bookings, error } = await query
-    if (error) throw error
-
-    // Fetch instances
-    const instanceIds = Array.from(
-      new Set(
-        (bookings || [])
-          .flatMap((b: any) => [b.depart_flight_instance_id, b.return_flight_instance_id])
-          .filter(Boolean)
-      )
-    )
-
-    let instanceMap = new Map<string, any>()
-    if (instanceIds.length > 0) {
-      const { data: instances } = await supabase
-        .from("flight_instances")
-        .select("id, travel_date, flights(id, airline, origin, destination, departure_time, arrival_time)")
-        .in("id", instanceIds)
-
-      if (instances) {
-        instanceMap = new Map(instances.map((i: any) => [i.id, i]))
-      }
-    }
-
-    let list = (bookings || []).map((b: any) => {
-      const depInst = instanceMap.get(b.depart_flight_instance_id)
-      const depFlight: any = Array.isArray(depInst?.flights) ? depInst.flights[0] : depInst?.flights
-      const primaryPax = b.booking_passengers?.[0]
-      const paxName = primaryPax
-        ? `${primaryPax.title ? primaryPax.title + " " : ""}${primaryPax.first_name || ""} ${primaryPax.last_name || ""}`.trim()
-        : "Traveler"
-
-      const flightNumber = depFlight ? deriveFlightNumber(depFlight.airline, depInst?.id || b.id) : "NVG-102"
-      const route = depFlight ? `${depFlight.origin} → ${depFlight.destination}` : "DEL → BLR"
-      const seat = b.booking_seats?.[0]?.seat_number || "12A"
-
-      return {
-        id: b.id,
-        pnr: b.pnr || "NVG999",
-        status: b.status || "confirmed",
-        passengerName: paxName,
-        passengerCount: b.passenger_count || b.booking_passengers?.length || 1,
-        email: b.contact_email || primaryPax?.email || "customer@navigo.app",
-        mobile: b.contact_mobile || primaryPax?.mobile || "—",
-        flightNumber,
-        airline: depFlight?.airline || "Navigo Airlines",
-        route,
-        travelDate: depInst?.travel_date || "2026-08-26",
-        departureTime: depFlight?.departure_time || "06:00:00",
-        seat,
-        cabinClass: b.booking_seats?.[0]?.cabin_class || "Economy",
-        baseFare: b.base_fare || 4500,
-        taxesAndFees: b.taxes_and_fees || 850,
-        seatPrice: b.seat_selection_price || 0,
-        mealsPrice: b.meals_price || 0,
-        totalPrice: b.total_price || 5350,
-        paidAmount: b.paid_amount || b.total_price || 5350,
-        paymentMethod: b.payment_method || "Credit Card",
-        paidAt: b.paid_at || b.created_at,
-        createdAt: b.created_at,
-        passengers: (b.booking_passengers || []).map((p: any) => ({
-          id: p.id,
-          name: `${p.first_name || ""} ${p.last_name || ""}`.trim(),
-          type: p.passenger_type || "Adult",
-          gender: p.gender || "—",
-          dob: p.date_of_birth || "—",
-          frequentFlyer: p.frequent_flyer || "—",
-        })),
-        seats: (b.booking_seats || []).map((s: any) => ({
-          seatNumber: s.seat_number,
-          cabinClass: s.cabin_class,
-          price: s.price,
-        })),
-      }
-    })
-
-    if (search) {
-      const q = search.toLowerCase()
-      list = list.filter(
-        (b) =>
-          b.pnr.toLowerCase().includes(q) ||
-          b.passengerName.toLowerCase().includes(q) ||
-          b.email.toLowerCase().includes(q) ||
-          b.flightNumber.toLowerCase().includes(q) ||
-          b.route.toLowerCase().includes(q)
-      )
-    }
-
-    return NextResponse.json({ bookings: list })
-  } catch (err: any) {
-    console.error("ADMIN BOOKINGS FETCH ERROR:", err)
-    return NextResponse.json({ error: "Failed to fetch bookings" }, { status: 500 })
-  }
-}
-
-export async function PATCH(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
-  }
-
-  try {
-    const body = await req.json()
-    const { id, status, reason } = body
-
-    if (!id || !status) {
-      return NextResponse.json({ error: "Booking ID and new status required" }, { status: 400 })
-    }
-
-    const { data, error } = await supabase
-      .from("bookings")
-      .update({ status, updated_at: new Date().toISOString() })
-      .eq("id", id)
-      .select()
-      .single()
-
-    if (error) throw error
-
-    recordAdminAuditLog(
-      admin,
-      `BOOKING_STATUS_${status.toUpperCase()}`,
-      `PNR ${data.pnr} (ID: ${id})`,
-      { reason, newStatus: status }
-    )
-
-    return NextResponse.json({ success: true, booking: data })
-  } catch (err: any) {
-    console.error("ADMIN BOOKINGS UPDATE ERROR:", err)
-    return NextResponse.json({ error: "Failed to update booking status" }, { status: 500 })
-  }
-}
+// Cancelling or refunding frees the seats immediately and invalidates boarding passes.
+export const PATCH = adminRoute("bookings", async (req, admin) => {
+  const { id, status, reason } = await req.json()
+  const [current] = await query("select id, pnr, status, paid_amount from bookings where id = $1", [id])
+  if (!current) throw new AdminError("Booking not found", 404)
+  if (!NEXT[current.status]?.includes(status)) throw new AdminError(`A ${current.status} booking can't be changed to ${status}.`, 409)
+  if (status === "refunded" && !["SUPER_ADMIN", "FINANCE"].includes(admin.role)) throw new AdminError("Refunds need a Finance or Super Admin login.", 403)
+  const [updated] = await query("update bookings set status = $2, updated_at = now() where id = $1 and status = $3 returning id", [id, status, current.status])
+  if (!updated) throw new AdminError("This booking changed while you were looking at it. Reload and try again.", 409)
+  await query("update smart_checkins set status = 'cancelled', face_descriptor_enc = null, updated_at = now() where booking_id = $1 and status = 'registered'", [id])
+  await audit(admin, `BOOKING_${status.toUpperCase()}`, `PNR ${current.pnr}`, { reason, amount: current.paid_amount })
+  return NextResponse.json({ success: true, status })
+})

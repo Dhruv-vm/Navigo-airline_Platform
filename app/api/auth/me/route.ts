@@ -1,34 +1,28 @@
 import { NextResponse } from "next/server"
 import jwt from "jsonwebtoken"
-import { supabase } from "@/lib/supabase"
+import { getJwtSecret } from "@/lib/secret"
+import { ADMIN_ACCOUNTS } from "@/lib/admin-auth"
+import { db } from "@/lib/db"
+import { USER_COOKIE, sessionToken } from "@/lib/auth-cookie"
 
 export async function GET(req: Request) {
   try {
-    console.log("🔍 CHECKING AUTH")
+    const token = sessionToken(req, USER_COOKIE)
 
-    const authHeader = req.headers.get("authorization")
-
-    if (!authHeader) {
+    if (!token) {
       return NextResponse.json(
-        { error: "No token" },
+        { error: "Not signed in" },
         { status: 401 }
       )
     }
 
-    const token = authHeader.split(" ")[1]
-
     // VERIFY TOKEN
-    const secret = process.env.JWT_SECRET || "navigo_jwt_secret_token_2026"
-    const decoded: any = jwt.verify(token, secret)
-
-    console.log("✅ TOKEN VALID")
+    const secret = getJwtSecret()
+    const decoded = jwt.verify(token, secret) as { userId?: string; isAdmin?: boolean; role?: string }
 
     // CHECK IF ADMIN USER
     if (decoded.isAdmin || decoded.role || (typeof decoded.userId === "string" && decoded.userId.startsWith("adm-"))) {
-      const { DEMO_ADMIN_ACCOUNTS } = await import("@/lib/admin-auth")
-      const admin = DEMO_ADMIN_ACCOUNTS.find(
-        (a) => a.id === decoded.userId || a.email.toLowerCase() === (decoded.email || "").toLowerCase()
-      )
+      const admin = ADMIN_ACCOUNTS.find((a) => a.id === decoded.userId)
       if (admin) {
         return NextResponse.json({
           user: {
@@ -43,7 +37,7 @@ export async function GET(req: Request) {
     }
 
     // GET USER FROM DB
-    const { data: user, error } = await supabase
+    const { data: user, error } = await db
       .from("users")
       .select("id, name, email")
       .eq("id", decoded.userId)
@@ -60,8 +54,8 @@ export async function GET(req: Request) {
       user,
     })
 
-  } catch (err: any) {
-    console.error("❌ AUTH ERROR:", err)
+  } catch {
+    
     return NextResponse.json(
       { error: "Invalid token" },
       { status: 401 }

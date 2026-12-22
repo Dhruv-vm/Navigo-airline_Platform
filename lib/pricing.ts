@@ -20,6 +20,9 @@ export type PricingInput = {
   totalSeats?: number
   travelDate: string // "YYYY-MM-DD"
   today?: Date // injectable for testing; defaults to now
+  minMultiplier?: number // set from the admin console
+  maxMultiplier?: number
+  seed?: string // usually the flight id, so each flight gets its own small, stable variation
 }
 
 export type PricingBreakdown = {
@@ -49,7 +52,7 @@ function getDemandFactor(availableSeats: number, totalSeats: number): number {
 
 // Classic "book early, save money" curve. Far out = cheaper, last few
 // days = noticeably pricier, same-day = most expensive.
-function getDaysFactor(daysUntilDeparture: number): number {
+export function getDaysFactor(daysUntilDeparture: number): number {
   if (daysUntilDeparture <= 0) return 1.6
   if (daysUntilDeparture <= 2) return 1.45
   if (daysUntilDeparture <= 5) return 1.25
@@ -61,7 +64,7 @@ function getDaysFactor(daysUntilDeparture: number): number {
 
 // Friday/Sunday (peak leisure + return-to-work travel) cost a bit more;
 // midweek is cheapest.
-function getDowFactor(dateStr: string): number {
+export function getDowFactor(dateStr: string): number {
   const clean = (dateStr || "").slice(0, 10)
   const [y, m, d] = clean.split("-").map(Number)
   const date = new Date(y, (m || 1) - 1, d || 1)
@@ -122,13 +125,14 @@ export function computeDynamicPrice(input: PricingInput): PricingBreakdown {
   const demandFactor = getDemandFactor(availableSeats, totalSeats)
   const daysFactor = getDaysFactor(daysUntilDeparture)
   const dowFactor = getDowFactor(input.travelDate)
-  const jitterFactor = getJitterFactor(`${input.travelDate}-${availableSeats}`)
+  // Seeded by flight and date only, so selling a seat can never nudge a fare down.
+  const jitterFactor = getJitterFactor(`${input.seed ?? ""}-${input.travelDate}`)
 
   // Clamp the COMBINED multiplier (not each factor individually) so the
   // worst-case stacking (full flight + last-minute + Friday + jitter high)
   // still lands in a believable range — roughly 0.8x to 2.0x base price.
   const rawMultiplier = demandFactor * daysFactor * dowFactor * jitterFactor
-  const combinedMultiplier = clamp(rawMultiplier, 0.8, 2.0)
+  const combinedMultiplier = clamp(rawMultiplier, input.minMultiplier ?? 0.8, input.maxMultiplier ?? 2.0)
 
   const finalPrice = Math.round((input.basePrice * combinedMultiplier) / 10) * 10 // round to nearest ₹10
 
@@ -143,4 +147,44 @@ export function computeDynamicPrice(input: PricingInput): PricingBreakdown {
     occupancyPct,
     daysUntilDeparture,
   }
+}
+/**
+ * Price of a seat upgrade in one cabin, from how full that cabin is.
+ * Flat until the cabin is half full, then rising to +50% as it fills. Standard economy seats are included (₹0).
+ */
+export function cabinSeatPrice(base: number, available: number, total: number): number {
+  if (base <= 0 || total <= 0) return 0
+  const occ = clamp(1 - available / total, 0, 1)
+  const mult = occ < 0.5 ? 1 : 1 + (occ - 0.5)
+  return Math.round((base * mult) / 50) * 50
+}
+
+export type PriceWhy = {
+  reasons: { label: string; pct: number }[]
+  seatsLeft: number
+  stepUp: { inDays: number; pct: number } | null
+}
+
+const pctOf = (f: number) => Math.round((f - 1) * 100)
+const DOW = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/** Plain-language reasons behind a fare, plus when the booking-window step next pushes it up. */
+export function explainPrice(b: PricingBreakdown, travelDate: string, seatsLeft: number): PriceWhy {
+  const d = b.daysUntilDeparture
+  const dow = new Date(`${travelDate.slice(0, 10)}T00:00:00`).getDay()
+  const reasons = [
+    { label: b.occupancyPct >= 50 ? `${b.occupancyPct}% of seats sold` : "Plenty of seats left", pct: pctOf(b.demandFactor) },
+    { label: d > 45 ? "Booked well ahead" : d > 21 ? "Booked 3+ weeks ahead" : d > 10 ? `${d} days to go` : d > 0 ? `Only ${d} day${d === 1 ? "" : "s"} to go` : "Flying today", pct: pctOf(b.daysFactor) },
+    { label: `${DOW[dow] ?? "Day"} departure`, pct: pctOf(b.dowFactor) },
+  ]
+  // Booking-window steps: 45 → 21 → 10 → 5 → 2 → 0 days out.
+  const steps = [45, 21, 10, 5, 2, 0]
+  const next = steps.find((s) => s < d)
+  let stepUp: PriceWhy["stepUp"] = null
+  if (next !== undefined) {
+    const now = getDaysFactor(d), after = getDaysFactor(next)
+    const inDays = d - next
+    if (after > now && inDays <= 14) stepUp = { inDays, pct: Math.round((after / now - 1) * 100) }
+  }
+  return { reasons, seatsLeft, stepUp }
 }

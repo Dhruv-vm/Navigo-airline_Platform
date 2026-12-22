@@ -1,1385 +1,353 @@
 "use client"
 
-import { useEffect, useMemo, useState, Suspense, type MouseEvent as ReactMouseEvent } from "react"
-import { useSearchParams, useRouter } from "next/navigation"
-import { motion, AnimatePresence } from "framer-motion"
-import Navbar from "@/components/navbar"
-import FlightCard from "@/components/FlightCard"
-import PriceInsight from "@/components/PriceInsight"
-import { getNavPointsBalance, pointsToDiscount } from "@/lib/navpoints"
-import { airports } from "@/lib/airports"
+import { Suspense, useEffect, useMemo, useState } from "react"
+import { useRouter, useSearchParams } from "next/navigation"
+import { ArrowRight, BadgeIndianRupee, Briefcase, CalendarDays, Check, ChevronDown, Clock, Info, PencilLine, Plane, PlaneTakeoff, ShieldCheck, SlidersHorizontal, Sparkles, Star, TrendingUp, Users, Zap } from "lucide-react"
+import { cabinSeatPrice, type PriceWhy } from "@/lib/pricing"
+import { motion } from "framer-motion"
+import Shell from "@/components/shell"
+import SearchBox, { searchUrl, type SearchState } from "@/components/searchbox"
+import { AirlineLogo, Empty, Loading, Notice, Spinner } from "@/components/ui/kit"
+import { cityName } from "@/lib/airports"
+import { useSession } from "@/lib/session"
+import { BAGGAGE, CABIN_LABEL, CABIN_ORDER, aircraftConfig, type CabinClass } from "@/lib/cabins"
+import { allIn, dateIST, formatDate, formatTime, inr, tripFare, travellersLabel, timestamp } from "@/lib/flight-utils"
 
-function getAirportCity(code: string): string {
-  const match = airports.find((a) => a.code === code)
-  return match ? match.city : code
+type Flight = {
+  id: string; flight_instance_id: string; flight_number: string; airline: string; origin: string; destination: string
+  departure_time: string; arrival_time: string; duration: string; duration_minutes: number; aircraft: string; travel_date: string
+  stops: number; stop_airport: string | null; final_price: number; tax_amount: number; fee_amount: number; gate: string | null
+  available_seats: number; on_time_pct: number | null; tags?: string[]; why?: PriceWhy; rating?: number | null; rating_count?: number | null; status: string; seats_premium_economy: number; seats_business: number; seats_first: number; seats_economy: number
 }
+type Sort = "best" | "price" | "early" | "fast"
+const SLOTS = [{ id: "morning", label: "Before noon", test: (h: number) => h < 12 }, { id: "afternoon", label: "Noon to 6 PM", test: (h: number) => h >= 12 && h < 18 }, { id: "evening", label: "After 6 PM", test: (h: number) => h >= 18 }]
+const hour = (f: Flight) => Number(f.departure_time.slice(0, 2))
+const nextDay = (f: Flight) => f.arrival_time <= f.departure_time
 
-function formatDate(dateStr: string | null) {
-  if (!dateStr) return { date: "", day: "" }
-  const d = new Date(dateStr)
-  return {
-    date: d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
-    day: d.toLocaleDateString("en-IN", { weekday: "short" }),
-  }
-}
-
-// ✅ NEW — today's date as "YYYY-MM-DD" in local time, for comparing
-// against the `depart`/`return` query params (which arrive in that same
-// format). Used to decide whether same-day departure-time filtering
-// applies — a search for a future date should never hide flights.
-function todayDateStr() {
-  const d = new Date()
-  const yyyy = d.getFullYear()
-  const mm = String(d.getMonth() + 1).padStart(2, "0")
-  const dd = String(d.getDate()).padStart(2, "0")
-  return `${yyyy}-${mm}-${dd}`
-}
-
-// ✅ NEW — "HH:MM" or "HH:MM:SS" -> minutes since midnight, for comparing
-// a flight's departure_time against the current clock time.
-function parseTimeStrToMinutes(timeStr?: string | null): number | null {
-  if (!timeStr) return null
-  const match = timeStr.match(/^(\d{1,2}):(\d{2})/)
-  if (!match) return null
-  return Number(match[1]) * 60 + Number(match[2])
-}
-
-// Nobody can realistically search, book, and board a flight leaving in
-// the next few minutes — so for a same-day search, flights departing
-// sooner than this buffer from right now are excluded rather than shown
-// as a bookable (and already-unbookable) option.
-const MIN_DEPARTURE_BUFFER_MINUTES = 45
-
-// ✅ Option C safety net — normalises whatever field names the API returns
-// so FlightCard always gets `departure_time` and `arrival_time` as plain
-// "HH:MM" or "HH:MM:SS" strings, and `duration` as a human-readable string.
-function normalizeFlight(f: any) {
-  // --- times ---
-  const departure_time =
-    f.departure_time ??
-    f.dep_time ??
-    f.departureTime ??
-    f.scheduled_departure ??
-    null
-
-  const arrival_time =
-    f.arrival_time ??
-    f.arr_time ??
-    f.arrivalTime ??
-    f.scheduled_arrival ??
-    null
-
-  // --- duration ---
-  // If the API still sends a raw millisecond number (old bug), convert it.
-  let duration = f.duration
-  if (typeof duration === "number" && duration > 1000) {
-    const totalMins = Math.round(duration / 60000)
-    const h = Math.floor(totalMins / 60)
-    const m = totalMins % 60
-    duration = m > 0 ? `${h}h ${m}m` : `${h}h`
-  }
-
-  return { ...f, departure_time, arrival_time, duration }
-}
-
-// ✅ FIX — the /api/flights response now returns one row per *route
-// template* (the `flights` table: schedule, times, stops, aircraft — all
-// date-independent) with a nested `flight_instances` array, one row per
-// calendar date, holding the actual `fare_amount`, seat availability, and
-// the id that needs to be booked/held for that date. The page was still
-// treating each top-level row as an already-priced, already-bookable
-// flight, so `final_price` was `undefined` for everything — for dates
-// with no seeded instance at all (the known future-date gap) that meant
-// nothing to flatten a price from, so the results list came back empty
-// instead of surfacing the real data gap.
-//
-// This matches a route to the specific date being searched and merges
-// that instance's fare/id onto the flight object. Routes with no
-// instance for that date are dropped — if the list is still empty after
-// this, it means no `flight_instances` row exists yet for that
-// origin/destination/date in Supabase, not a frontend bug.
-function flattenFlightForDate(f: any, dateStr: string | null) {
-  if (!f) return null
-  const instances = Array.isArray(f.flight_instances) ? f.flight_instances : []
-
-  const matchedInstance = dateStr
-    ? instances.find((inst: any) => {
-        const instDate = inst.flight_date ?? inst.date ?? inst.travel_date ?? null
-        if (!instDate) return false
-        return String(instDate).slice(0, 10) === dateStr
-      }) || instances[0]
-    : instances[0]
-
-  const final_price =
-    f.final_price ??
-    matchedInstance?.fare_amount ??
-    matchedInstance?.final_price ??
-    matchedInstance?.price ??
-    f.price ??
-    f.base_price ??
-    4500
-
-  const available_seats =
-    f.available_seats ??
-    matchedInstance?.seats_available ??
-    matchedInstance?.available_seats ??
-    85
-
-  const base_price = f.base_price ?? (final_price ? Math.round(final_price * 0.85) : 3500)
-
-  let days_until_departure = 14
-  if (dateStr) {
-    const travel = new Date(dateStr)
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-    travel.setHours(0, 0, 0, 0)
-    const diffDays = Math.round((travel.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
-    days_until_departure = Math.max(0, isNaN(diffDays) ? 14 : diffDays)
-  }
-
-  const occupancy_pct = Math.max(10, Math.min(96, Math.round((1 - available_seats / 180) * 100)))
-  const price_factor = base_price && final_price ? final_price / base_price : 1.0
-
-  return {
-    ...f,
-    flight_id: f.id,
-    id: f.flight_instance_id ?? matchedInstance?.id ?? f.id,
-    final_price,
-    base_price,
-    available_seats,
-    occupancy_pct,
-    days_until_departure,
-    price_factor,
-  }
-}
-
-type SortMode = "best" | "cheapest" | "fastest" | "value"
-
-// Counts up to the target value instead of jumping straight to it —
-// used for the sticky-bar total price whenever the selection changes.
-function useCountUp(target: number, durationMs = 700) {
-  const [value, setValue] = useState(target)
+/** Two weeks of lowest fares around the chosen date. */
+function DateRibbon({ s, date, onPick }: { s: SearchState; date: string; onPick: (d: string) => void }) {
+  const from = useMemo(() => { const d = new Date(Date.parse(`${date}T00:00:00Z`) - 3 * 86_400_000).toISOString().slice(0, 10); const t = dateIST(); return d < t ? t : d }, [date])
+  const key = s.origin + s.destination + from
+  const [state, setState] = useState<{ key: string; fares: { date: string; price: number | null }[] }>({ key: "", fares: [] })
   useEffect(() => {
-    let raf: number
-    const start = performance.now()
-    const from = value
-    const tick = (now: number) => {
-      const progress = Math.min(1, (now - start) / durationMs)
-      const eased = 1 - Math.pow(1 - progress, 3)
-      setValue(Math.round(from + (target - from) * eased))
-      if (progress < 1) raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target])
-  return value
-}
-
-// Real click-position ripple (not a generic :active pulse) — reused on the
-// Edit Search and Continue buttons.
-function useRipple() {
-  const [ripples, setRipples] = useState<{ id: number; x: number; y: number }[]>([])
-  const spawn = (e: ReactMouseEvent<HTMLElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    const id = Date.now() + Math.random()
-    setRipples((r) => [...r, { id, x: e.clientX - rect.left, y: e.clientY - rect.top }])
-    setTimeout(() => setRipples((r) => r.filter((rp) => rp.id !== id)), 650)
-  }
-  return { ripples, spawn }
-}
-
-const airlineLogos: Record<string, string> = {
-  "IndiGo": "/airlines/indigo.png",
-  "Air India": "/airlines/airindia.png",
-  "Vistara": "/airlines/vistara.png",
-  "Akasa Air": "/airlines/akasa.png",
-  "Emirates": "/airlines/emirates.png",
-  "Qatar Airways": "/airlines/qatar.png",
-  "Japan Airlines": "/airlines/jal.png",
-  "Singapore Airlines": "/airlines/singapore.png",
-  "Singapore": "/airlines/singapore.png",
-  "SIA": "/airlines/singapore.png",
-  "Navigo Airlines": "/logo.png",
-  "Navigo": "/logo.png",
-}
-
-export default function FlightsPage() {
+    const c = new AbortController()
+    fetch(`/api/fares?origin=${s.origin}&destination=${s.destination}&days=7&from=${from}`, { signal: c.signal }).then((r) => r.json()).then((d) => setState({ key: s.origin + s.destination + from, fares: d.fares ?? [] })).catch(() => {})
+    return () => c.abort()
+  }, [s.origin, s.destination, from])
+  const fares = state.key === key ? state.fares : []
+  const low = Math.min(...fares.map((f) => f.price ?? Infinity))
+  const high = Math.max(...fares.map((f) => f.price ?? 0))
   return (
-    <Suspense fallback={<div className="min-h-screen bg-[#020614] text-white flex items-center justify-center">Loading flight search…</div>}>
-      <FlightsPageContent />
-    </Suspense>
+    <div className="mb-6 flex gap-1 overflow-x-auto rounded-2xl border border-line bg-surface/70 p-1.5" aria-label="Fares on nearby dates">
+      {(fares.length ? fares : Array.from({ length: 7 }, () => null)).map((f, i) => f ? (
+        <button key={f.date} onClick={() => onPick(f.date)} aria-pressed={f.date === date} className={`relative min-w-[92px] flex-1 rounded-[11px] px-2 py-2 text-center transition-colors ${f.date === date ? "" : "hover:bg-white/[0.05]"}`}>
+          {f.date === date && <motion.span layoutId="date-pill" transition={{ type: "spring", duration: 0.45, bounce: 0.2 }} className="absolute inset-0 -z-0 rounded-[11px] bg-raised ring-1 ring-amber-glow" />}
+          <span className="relative block text-[13px] font-semibold text-muted">{formatDate(f.date, { weekday: "short", day: "numeric", month: "short" })}</span>
+          <span className={`num relative block text-[15px] font-extrabold ${f.price === low ? "text-clear" : "text-ink"}`}>{f.price ? inr(f.price) : "Sold out"}</span>
+          {f.price !== null && <span aria-hidden className="relative mx-auto mt-1.5 block h-1 w-12 overflow-hidden rounded-full bg-line"><span className={`block h-full rounded-full transition-[width] duration-500 ${f.price === low ? "bg-clear" : "bg-sky-signal/60"}`} style={{ width: `${high > low ? 30 + (1 - (f.price - low) / (high - low)) * 70 : 100}%` }} /></span>}
+        </button>
+      ) : <div key={i} className="skeleton h-[58px] min-w-[92px] flex-1" />)}
+    </div>
   )
 }
 
-function FlightsPageContent() {
-  const searchParams = useSearchParams()
-  const router = useRouter()
+/** Seat price per cabin for this flight, from the same rule the server uses (upgrades rise as a cabin fills). */
+function cabinPrices(f: Flight): { cabin: CabinClass; seat: number; free: number; layout: string }[] {
+  const cfg = aircraftConfig(f.aircraft)
+  return CABIN_ORDER.map((c) => {
+    const free = Number(f[`seats_${c}`]) || 0
+    return { cabin: c, free, layout: cfg[c].layout, seat: cabinSeatPrice(cfg[c].price, free, cfg[c].total) }
+  }).filter((x) => cfg[x.cabin].total > 0)
+}
 
-  const origin = searchParams.get("origin")
-  const destination = searchParams.get("destination")
-  const depart = searchParams.get("depart")
-  const returnDate = searchParams.get("return")
-  const mode = searchParams.get("mode") || "oneway"
-  const passengers = Number(searchParams.get("pax")) || 1
-  const formattedDepart = formatDate(depart)
+const SHORT: Record<CabinClass, string> = { economy: "Economy", premium_economy: "Premium", business: "Business", first: "First" }
 
-  const [departFlights, setDepartFlights] = useState<any[]>([])
-  const [returnFlights, setReturnFlights] = useState<any[]>([])
-  const [sortBy, setSortBy] = useState<SortMode>("best")
-  const [maxPrice, setMaxPrice] = useState(100000)
-  const [selectedStops, setSelectedStops] = useState<number | null>(null)
-  const [selectedAirlines, setSelectedAirlines] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<"departure" | "return">("departure")
-  const [selectedDepartFlight, setSelectedDepartFlight] = useState<any>(null)
-  const [selectedReturnFlight, setSelectedReturnFlight] = useState<any>(null)
-  const [openSections, setOpenSections] = useState({ stops: true, price: true, airlines: true })
-  const [particles, setParticles] = useState<any[]>([])
-  const [userPoints, setUserPoints] = useState(650)
+const TAG_STYLE: Record<string, [string, React.ReactNode]> = {
+  Best: ["chip-amber", <Sparkles key="b" className="h-3.5 w-3.5" />],
+  Cheapest: ["chip-clear", <BadgeIndianRupee key="c" className="h-3.5 w-3.5" />],
+  Fastest: ["chip-sky", <Zap key="f" className="h-3.5 w-3.5" />],
+  "Top rated": ["chip-sky", <Star key="t" className="h-3.5 w-3.5" />],
+}
 
-  // Dynamically calculate maximum flight price limit from active flights
-  const currentLegFlights = activeTab === "departure" ? departFlights : returnFlights
-  const maxFlightPrice = useMemo(() => {
-    if (currentLegFlights.length === 0) return 100000
-    const highest = Math.max(...currentLegFlights.map((f) => f.final_price || f.base_price || 0))
-    return Math.max(20000, Math.ceil((highest * 1.1) / 5000) * 5000)
-  }, [currentLegFlights])
-
-  useEffect(() => {
-    if (maxFlightPrice > 0) {
-      setMaxPrice((prev) => (prev === 20000 || prev > maxFlightPrice ? maxFlightPrice : prev))
-    }
-  }, [maxFlightPrice])
-
-  useEffect(() => {
-    setUserPoints(getNavPointsBalance())
-    const handleUpdate = () => setUserPoints(getNavPointsBalance())
-    window.addEventListener("navpoints_updated", handleUpdate)
-    return () => window.removeEventListener("navpoints_updated", handleUpdate)
-  }, [])
-
-  // ── Animation state ────────────────────────────────────────────────────
-  const [mounted, setMounted] = useState(false)
-  const [flightsLoading, setFlightsLoading] = useState(true)
-  const [resetShake, setResetShake] = useState(false)
-  const [navigating, setNavigating] = useState(false)
-  const [swapSpin, setSwapSpin] = useState(false)
-  const editRipple = useRipple()
-  const continueRipple = useRipple()
-
-  const [showProceedBanner, setShowProceedBanner] = useState(false)
-  const [returnTabVisited, setReturnTabVisited] = useState(false)
-
-  const triggerReset = () => {
-    setSelectedStops(null)
-    setMaxPrice(maxFlightPrice)
-    setSelectedAirlines([])
-    setResetShake(true)
-    setTimeout(() => setResetShake(false), 420)
-  }
-
-  const toggleSection = (key: "stops" | "price" | "airlines") => {
-    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }))
-  }
-
-  useEffect(() => {
-    const t = requestAnimationFrame(() => setMounted(true))
-    return () => cancelAnimationFrame(t)
-  }, [])
-
-  useEffect(() => {
-    setParticles([...Array(30)].map(() => ({ top: Math.random() * 100, left: Math.random() * 100 })))
-  }, [])
-
-  useEffect(() => {
-    if (!origin || !destination) { setFlightsLoading(false); return }
-
-    setFlightsLoading(true)
-
-    const dateParam = depart || todayDateStr()
-    fetch(`/api/flights?origin=${origin}&destination=${destination}&depart=${dateParam}`)
-      .then((res) => res.json())
-      .then((data: any) => {
-        const list: any[] = Array.isArray(data) ? data : data?.flights || []
-        const flattened = list
-          .map((f: any) => flattenFlightForDate(normalizeFlight(f), dateParam))
-          .filter((f: any): f is NonNullable<typeof f> => f !== null)
-        setDepartFlights(flattened)
-      })
-      .catch((err) => {
-        console.error("[flights] depart fetch failed:", err)
-        setDepartFlights([])
-      })
-      .finally(() => setFlightsLoading(false))
-
-    if (mode === "roundtrip") {
-      const returnDateParam = returnDate || depart || todayDateStr()
-      fetch(`/api/flights?origin=${destination}&destination=${origin}&depart=${returnDateParam}`)
-        .then((res) => res.json())
-        .then((data: any) => {
-          const list: any[] = Array.isArray(data) ? data : data?.flights || []
-          const flattened = list
-            .map((f: any) => flattenFlightForDate(normalizeFlight(f), returnDateParam))
-            .filter((f: any): f is NonNullable<typeof f> => f !== null)
-          setReturnFlights(flattened)
-        })
-        .catch((err) => {
-          console.error("[flights] return fetch failed:", err)
-          setReturnFlights([])
-        })
-    }
-  }, [origin, destination, depart, returnDate, mode])
-
-  const switchTab = (tab: "departure" | "return") => {
-    setActiveTab(tab)
-    setSelectedStops(null)
-    setSelectedAirlines([])
-    setMaxPrice(maxFlightPrice)
-  }
-
-  const selectDepartureAndAdvance = (flight: any) => {
-    setSelectedDepartFlight(flight)
-    if (mode === "roundtrip") setShowProceedBanner(true)
-  }
-
-  const goToReturn = () => {
-    switchTab("return")
-    setReturnTabVisited(true)
-    setShowProceedBanner(false)
-    window.scrollTo({ top: 0, behavior: "smooth" })
-  }
-
-  const activeDateStr = activeTab === "departure" ? depart : returnDate
-
-  const applyFilters = (flights: any[], dateStr?: string | null) => {
-    return flights.filter((f) => {
-      if (typeof f.final_price === "number" && f.final_price > maxPrice) return false
-      if (selectedStops !== null && f.stops !== selectedStops) return false
-      if (selectedAirlines.length > 0 && !selectedAirlines.includes(f.airline)) return false
-      return true
-    })
-  }
-
-  const parseDurationMinutes = (duration?: string) => {
-    if (!duration) return null
-    const match = duration.match(/(\d+)\s*h(?:[^\d]*?(\d+)\s*m)?/i)
-    if (!match) return null
-    return Number(match[1] || 0) * 60 + Number(match[2] || 0)
-  }
-
-  const getDurationMinutes = (f: any) => {
-    // Prefer pre-computed numeric field from API
-    if (typeof f.duration_minutes === "number") return f.duration_minutes
-    const parsed = parseDurationMinutes(f.duration)
-    if (parsed !== null) return parsed
-    return 90 + (f.stops || 0) * 75
-  }
-
-  const getValueScore = (f: any) => f.final_price + getDurationMinutes(f) * 3
-  const getBestScore = (f: any) => f.final_price * 0.6 + getDurationMinutes(f) * 0.4
-
-  const formatDuration = (mins: number) => {
-    const h = Math.floor(mins / 60)
-    const m = mins % 60
-    return `${h}h ${m}m`
-  }
-
-  const applySort = (flights: any[]) => {
-    const sorted = [...flights]
-    if (sortBy === "cheapest") return sorted.sort((a, b) => a.final_price - b.final_price)
-    if (sortBy === "fastest") return sorted.sort((a, b) => getDurationMinutes(a) - getDurationMinutes(b))
-    if (sortBy === "value") return sorted.sort((a, b) => getValueScore(a) - getValueScore(b))
-    return sorted.sort((a, b) => getBestScore(a) - getBestScore(b))
-  }
-
-  const getMinPriceByAirline = (airline: string) => {
-    const sourceFlights = activeTab === "departure" ? departFlights : returnFlights
-    const flights = applyFilters(sourceFlights, activeDateStr).filter((f) => f.airline === airline)
-    if (!flights.length) return null
-    return Math.min(...flights.map((f) => f.final_price))
-  }
-
-  const stopsOptions = [
-    { value: 0, title: "Non-stop", subtitle: "Direct flights only", price: 3000, icon: "✈️" },
-    { value: 1, title: "1 Stop", subtitle: "One layover", price: 4000, icon: "🛫" },
-    { value: 2, title: "2+ Stops", subtitle: "Multiple layovers", price: 5000, icon: "🔀" },
-  ]
-
-  const airlinesList = ["IndiGo", "Air India", "Vistara", "Singapore Airlines", "Emirates", "Qatar Airways", "Akasa Air"]
-
-  const activeFlights = activeTab === "departure" ? departFlights : returnFlights
-  const currentFiltered = applyFilters(activeFlights, activeDateStr)
-
-  const cheapestFlight = currentFiltered.length
-    ? [...currentFiltered].sort((a, b) => a.final_price - b.final_price)[0]
-    : null
-
-  const fastestFlight = currentFiltered.length
-    ? [...currentFiltered].sort((a, b) => getDurationMinutes(a) - getDurationMinutes(b))[0]
-    : null
-
-  const bestValueFlight = currentFiltered.length
-    ? [...currentFiltered].sort((a, b) => getValueScore(a) - getValueScore(b))[0]
-    : null
-
-  const bestFlight = currentFiltered.length
-    ? [...currentFiltered].sort((a, b) => getBestScore(a) - getBestScore(b))[0]
-    : null
-
-  const summaryCards: { key: SortMode; label: string; icon: string; flight: any }[] = [
-    { key: "best", label: "Best", icon: "⭐", flight: bestFlight },
-    { key: "cheapest", label: "Cheapest", icon: "💰", flight: cheapestFlight },
-    { key: "fastest", label: "Fastest", icon: "⚡", flight: fastestFlight },
-    { key: "value", label: "Value", icon: "🎯", flight: bestValueFlight },
-  ]
-
-  const cardMeta: Record<SortMode, {
-    color: string;
-    badgeBg: string;
-    badgeBorder: string;
-    badgeText: string;
-    border: string;
-    glow: string;
-    tagline: string;
-  }> = {
-    best: {
-      color: "#F59E0B",
-      badgeBg: "bg-amber-400/15",
-      badgeBorder: "border-amber-400/30",
-      badgeText: "text-amber-300",
-      border: "border-amber-400/50",
-      glow: "shadow-[0_0_30px_rgba(251,191,36,0.22)]",
-      tagline: "Top Pick",
-    },
-    cheapest: {
-      color: "#10B981",
-      badgeBg: "bg-emerald-400/15",
-      badgeBorder: "border-emerald-400/30",
-      badgeText: "text-emerald-300",
-      border: "border-emerald-400/50",
-      glow: "shadow-[0_0_30px_rgba(52,211,153,0.22)]",
-      tagline: "Lowest Fare",
-    },
-    fastest: {
-      color: "#06B6D4",
-      badgeBg: "bg-cyan-400/15",
-      badgeBorder: "border-cyan-400/30",
-      badgeText: "text-cyan-300",
-      border: "border-cyan-400/50",
-      glow: "shadow-[0_0_30px_rgba(6,182,212,0.22)]",
-      tagline: "Min Duration",
-    },
-    value: {
-      color: "#8B5CF6",
-      badgeBg: "bg-violet-400/15",
-      badgeBorder: "border-violet-400/30",
-      badgeText: "text-violet-300",
-      border: "border-violet-400/50",
-      glow: "shadow-[0_0_30px_rgba(139,92,246,0.22)]",
-      tagline: "Smart Choice",
-    },
-  }
-
-  const handleContinue = () => {
-    if (!selectedDepartFlight) return
-
-    const totalPrice =
-      (selectedDepartFlight.final_price + (selectedReturnFlight?.final_price || 0)) * passengers
-
-    const checkoutSelection = {
-      departFlight: selectedDepartFlight,
-      returnFlight: selectedReturnFlight || null,
-      passengers,
-      mode,
-      totalPrice,
-      origin,
-      destination,
-      savedAt: Date.now(),
-    }
-
-    try {
-      sessionStorage.setItem("navigo:checkoutSelection", JSON.stringify(checkoutSelection))
-    } catch (err) {
-      console.error("Failed to persist checkout selection:", err)
-    }
-
-    const params = new URLSearchParams({
-      departId: String(selectedDepartFlight.id),
-      total: String(totalPrice),
-      pax: String(passengers),
-      mode,
-    })
-
-    if (selectedReturnFlight) params.set("returnId", String(selectedReturnFlight.id))
-
-    const go = () => router.push(`/checkout/passengers?${params.toString()}`)
-
-    // Native View Transitions API — real cross-page slide/fade, no library.
-    // Falls back to a plain navigation on browsers that don't support it
-    // (Safari/Firefox as of this writing), so nothing breaks either way.
-    setNavigating(true)
-    if (typeof (document as any).startViewTransition === "function") {
-      ;(document as any).startViewTransition(() => {
-        go()
-      })
-    } else {
-      setTimeout(go, 180)
-    }
-  }
-
-  const stickyTotal = selectedDepartFlight
-    ? (selectedDepartFlight.final_price + (selectedReturnFlight?.final_price || 0)) * passengers
-    : 0
-  const displayedStickyTotal = useCountUp(stickyTotal)
-
-  // Glow the Return tab whenever there's a departure selection the person
-  // hasn't acted on yet — clears the moment they actually visit it.
-  const returnTabShouldGlow = mode === "roundtrip" && !!selectedDepartFlight && !returnTabVisited && activeTab === "departure"
-
-  // ✅ NEW: on the Return tab, the leg actually runs destination → origin —
-  // the top summary box was always showing origin/destination regardless
-  // of which tab was active, which reads wrong once you're looking at
-  // return flights. Swap which city displays under "From" vs "To" to
-  // match the leg you're actually looking at.
-  const displayFrom = activeTab === "return" ? destination : origin
-  const displayTo = activeTab === "return" ? origin : destination
-
+function FlightRow({ f, pax, selected, cabin, onSelect, onContinue, continueLabel }: {
+  f: Flight; pax: number; selected: boolean; cabin: CabinClass; onSelect: (cabin: CabinClass) => void; onContinue: () => void; continueLabel: string | null
+}) {
+  const [open, setOpen] = useState(false)
+  const cabins = cabinPrices(f)
+  const base = allIn(f)
+  const pick = (c: CabinClass) => { onSelect(c); setOpen(true) }
   return (
-    <div className={`relative min-h-screen text-white overflow-hidden page-enter ${mounted ? "is-mounted" : ""}`}>
-
-      {/* BACKGROUND — swapped the cool blue wash for the same warm dark
-          navy + amber/cyan ambient glow used on every other page, so this
-          no longer reads as a different, unbranded template. */}
-      <div className="absolute inset-0 bg-[#060B14]" />
-      <div className="absolute inset-0 bg-gradient-to-br from-amber-500/[0.04] via-transparent to-cyan-500/[0.05]" />
-
-      {/* GLOW */}
-      <div className="absolute top-[-150px] left-[10%] w-[500px] h-[500px] bg-amber-500/[0.06] blur-[140px] rounded-full" />
-      <div className="absolute bottom-[-200px] right-[10%] w-[500px] h-[500px] bg-cyan-400/[0.06] blur-[140px] rounded-full" />
-      <div className="absolute top-[20%] right-[25%] w-[350px] h-[350px] bg-blue-500/[0.04] blur-[130px] rounded-full" />
-
-      {/* PARTICLES */}
-      <div className="absolute inset-0">
-        {particles.map((p, i) => (
-          <div key={i} className="absolute w-1 h-1 bg-white/30 rounded-full"
-            style={{ top: `${p.top}%`, left: `${p.left}%` }} />
-        ))}
-      </div>
-
-      <div className="relative z-10">
-        <Navbar />
-
-        {/* TOP BAR - LUXURY COCKPIT COMMAND BAR */}
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-24 pb-5">
-          <motion.div
-            initial={{ opacity: 0, y: -12 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.35, ease: "easeOut" }}
-            className="relative bg-gradient-to-r from-[#0C1729]/95 via-[#0F1E33]/98 to-[#0A1424]/95 border border-white/[0.12] rounded-3xl p-4 sm:p-5 lg:px-7 lg:py-5 shadow-[0_20px_50px_rgba(0,0,0,0.55)] backdrop-blur-2xl overflow-hidden"
-          >
-            {/* Top decorative hairline */}
-            <div className="absolute top-0 left-0 right-0 h-[2px] bg-gradient-to-r from-transparent via-amber-400/70 to-transparent" />
-
-            <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4 lg:gap-6">
-
-              {/* LEFT: Trip Type + Route Hub */}
-              <div className="flex items-center gap-3 sm:gap-5 flex-wrap sm:flex-nowrap shrink-0">
-                {/* Trip Mode Pill */}
-                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.04] border border-white/10 text-xs font-semibold text-slate-300 shrink-0">
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-                  </span>
-                  <span className="capitalize">{mode}</span>
-                  {activeTab === "return" && mode === "roundtrip" && (
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 bg-cyan-400/15 border border-cyan-400/30 rounded-full px-2 py-0.5 ml-1">
-                      Return Leg
-                    </span>
-                  )}
-                </div>
-
-                {/* Cities & Airport Codes */}
-                <div className="flex items-center gap-3 sm:gap-4">
-                  <div className="text-left">
-                    <p className="text-[10px] uppercase font-bold text-slate-400 tracking-wider truncate max-w-[85px] sm:max-w-[110px]">
-                      {getAirportCity(displayFrom || "")}
-                    </p>
-                    <p className="font-display text-2xl sm:text-3xl font-black tracking-tight text-white leading-none mt-0.5">
-                      {displayFrom}
-                    </p>
-                  </div>
-
-                  <motion.button
-                    whileHover={{ scale: 1.1, rotate: swapSpin ? 360 : 180 }}
-                    whileTap={{ scale: 0.9 }}
-                    onClick={() => setSwapSpin((v) => !v)}
-                    aria-label="Route vector indicator"
-                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-amber-400/10 border border-amber-400/25 text-amber-300 flex items-center justify-center hover:bg-amber-400/20 transition-all shrink-0 cursor-pointer shadow-[0_0_15px_rgba(251,191,36,0.15)]"
-                  >
-                    <span className="text-sm">⇄</span>
-                  </motion.button>
-
-                  <div className="text-left">
-                    <p className="text-[10px] uppercase font-bold text-amber-300/80 tracking-wider truncate max-w-[85px] sm:max-w-[110px]">
-                      {getAirportCity(displayTo || "")}
-                    </p>
-                    <p className="font-display text-2xl sm:text-3xl font-black tracking-tight text-amber-300 leading-none mt-0.5">
-                      {displayTo}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* CENTER: Compact Spec Chips (Dates, Pax, NavPoints) */}
-              <div className="flex items-center gap-2 sm:gap-3 flex-wrap lg:flex-nowrap lg:justify-center overflow-x-auto py-0.5">
-                {/* Dates Chip */}
-                <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/10 shrink-0">
-                  <span className="text-sm">📅</span>
-                  <div className="text-left leading-tight">
-                    <p className="text-[10px] uppercase font-semibold text-slate-400">
-                      {mode === "roundtrip" ? "Depart - Return" : "Departure"}
-                    </p>
-                    <p className="text-xs sm:text-sm font-bold text-white whitespace-nowrap">
-                      {formattedDepart.date}
-                      {mode === "roundtrip" && returnDate && (
-                        <span className="text-amber-300/90 ml-1.5">⇄ {formatDate(returnDate).date}</span>
-                      )}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Passengers Chip */}
-                <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/10 shrink-0">
-                  <span className="text-sm">👥</span>
-                  <div className="text-left leading-tight">
-                    <p className="text-[10px] uppercase font-semibold text-slate-400">Travelers</p>
-                    <p className="text-xs sm:text-sm font-bold text-white whitespace-nowrap">
-                      {passengers} <span className="text-cyan-300 font-medium text-xs">Economy</span>
-                    </p>
-                  </div>
-                </div>
-
-                {/* NavPoints Chip */}
-                <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-amber-400/10 border border-amber-400/25 shrink-0">
-                  <span className="text-sm">🪙</span>
-                  <div className="text-left leading-tight">
-                    <p className="text-[10px] uppercase font-bold text-amber-300">
-                      {userPoints} NavPoints
-                    </p>
-                    <p className="text-[10px] text-slate-400 whitespace-nowrap">
-                      ₹{pointsToDiscount(userPoints)} reward savings
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* RIGHT: Edit Search Action Button */}
-              <div className="flex items-center justify-end shrink-0">
-                <motion.button
-                  whileHover={{ scale: 1.05 }}
-                  whileTap={{ scale: 0.95 }}
-                  onClick={() => router.push("/")}
-                  onMouseDown={editRipple.spawn}
-                  className="relative overflow-hidden px-5 py-2.5 rounded-full border border-amber-400/30 bg-amber-400/10 text-amber-200 font-semibold text-xs sm:text-sm hover:bg-amber-400/20 hover:border-amber-400/50 shadow-[0_0_20px_rgba(251,191,36,0.18)] transition-all cursor-pointer flex items-center gap-2"
-                >
-                  {editRipple.ripples.map((rp) => (
-                    <span key={rp.id} className="ripple" style={{ left: rp.x, top: rp.y }} />
-                  ))}
-                  <span>✏️</span>
-                  <span className="whitespace-nowrap">Edit Search</span>
-                </motion.button>
-              </div>
-
-            </div>
-          </motion.div>
-        </div>
-
-        {/* MAIN */}
-        <div className="max-w-7xl 2xl:max-w-[1440px] mx-auto px-4 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 pb-32">
-
-          {/* FILTERS */}
-          <div className="col-span-1 lg:col-span-3 min-w-0 space-y-6">
-            <div className="filters-slide-in relative bg-gradient-to-b from-[#0D1A2C] to-[#0A1424] p-6 rounded-2xl border border-white/[0.08] ticket-edge overflow-hidden">
-
-              <div className="flex justify-between items-start mb-6">
-                <div>
-                  <h2 className="font-display text-xl font-bold">Filters</h2>
-                  <p className="text-xs text-slate-500 mt-1">Refine your flight search</p>
-                </div>
-                <button
-                  onClick={triggerReset}
-                  className={`reset-btn flex items-center gap-1 text-sm text-cyan-300 hover:text-cyan-200 transition-colors ${resetShake ? "reset-shake" : ""}`}
-                >
-                  <span className={resetShake ? "reset-spin" : ""}>↻</span> Reset
-                </button>
-              </div>
-
-              {/* STOPS */}
-              <div className="mb-6">
-                <button type="button" onClick={() => toggleSection("stops")}
-                  className="w-full flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-full bg-amber-400/10 border border-amber-400/20 flex items-center justify-center text-base">✈️</div>
-                    <div className="text-left">
-                      <p className="text-sm font-semibold">Stops</p>
-                      <p className="text-xs text-slate-500">Choose the number of stops</p>
-                    </div>
-                  </div>
-                  <span className="text-slate-500 text-xs">{openSections.stops ? "▲" : "▼"}</span>
-                </button>
-
-                <div className="grid transition-all duration-300 ease-out" style={{ gridTemplateRows: openSections.stops ? "1fr" : "0fr" }}>
-                  <div className="overflow-hidden">
-                    <div className="space-y-2 pt-0.5">
-                      {stopsOptions.map((s) => {
-                        const isSelected = selectedStops === s.value
-                        return (
-                          <div key={s.value}
-                            role="radio"
-                            aria-checked={isSelected}
-                            tabIndex={0}
-                            onClick={() => setSelectedStops(s.value)}
-                            onKeyDown={(e) => e.key === "Enter" && setSelectedStops(s.value)}
-                            className={`filter-row flex items-center justify-between px-3 py-3 rounded-xl cursor-pointer border transition-all duration-200
-                            ${isSelected
-                              ? "bg-amber-400/[0.1] border-amber-400/40 shadow-[0_0_0_1px_rgba(251,191,36,0.15)]"
-                              : "bg-white/[0.02] border-white/10 hover:bg-white/5 hover:border-white/20"}`}
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className={`w-9 h-9 rounded-lg flex items-center justify-center text-base transition-colors ${isSelected ? "bg-amber-400/[0.16]" : "bg-amber-400/[0.08]"}`}>{s.icon}</div>
-                              <div>
-                                <p className="text-sm font-medium">{s.title}</p>
-                                <p className="text-xs text-slate-500">{s.subtitle}</p>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-3">
-                              <span className="text-xs text-slate-400">₹{s.price.toLocaleString("en-IN")}</span>
-                              <span className={`custom-radio ${isSelected ? "is-checked" : ""}`}>
-                                <span className="custom-radio-dot" />
-                              </span>
-                            </div>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* PRICE */}
-              <div className="mb-6">
-                <button type="button" onClick={() => toggleSection("price")}
-                  className="w-full flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-full bg-amber-400/10 border border-amber-400/20 flex items-center justify-center text-base">🏷️</div>
-                    <div className="text-left">
-                      <p className="text-sm font-semibold">Price Range</p>
-                      <p className="text-xs text-slate-500">Select your budget range</p>
-                    </div>
-                  </div>
-                  <span className="text-slate-500 text-xs">{openSections.price ? "▲" : "▼"}</span>
-                </button>
-
-                <div className="grid transition-all duration-300 ease-out" style={{ gridTemplateRows: openSections.price ? "1fr" : "0fr" }}>
-                  <div className="overflow-hidden">
-                    <div className="pt-0.5">
-                      <input
-                        type="range"
-                        min={1000}
-                        max={maxFlightPrice}
-                        step={maxFlightPrice > 30000 ? 1000 : 250}
-                        value={Math.min(maxPrice, maxFlightPrice)}
-                        onChange={(e) => setMaxPrice(Number(e.target.value))}
-                        className="w-full accent-amber-400"
-                      />
-                      <div className="flex items-center justify-between text-xs text-slate-400 mt-2">
-                        <span>₹1,000</span>
-                        <span className="px-3 py-1 rounded-full bg-amber-400/[0.08] border border-amber-400/20 text-amber-200">
-                          ₹1,000 - ₹{Math.min(maxPrice, maxFlightPrice).toLocaleString("en-IN")}
-                        </span>
-                        <span>₹{maxFlightPrice.toLocaleString("en-IN")}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* AIRLINES */}
-              <div>
-                <button type="button" onClick={() => toggleSection("airlines")}
-                  className="w-full flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-full bg-amber-400/10 border border-amber-400/20 flex items-center justify-center text-base">✈️</div>
-                    <div className="text-left">
-                      <p className="text-sm font-semibold">Airlines</p>
-                      <p className="text-xs text-slate-500">Select preferred airlines</p>
-                    </div>
-                  </div>
-                  <span className="text-slate-500 text-xs">{openSections.airlines ? "▲" : "▼"}</span>
-                </button>
-
-                <div className="grid transition-all duration-300 ease-out" style={{ gridTemplateRows: openSections.airlines ? "1fr" : "0fr" }}>
-                  <div className="overflow-hidden">
-                    <div className="space-y-2 pt-0.5">
-                      {airlinesList.map((airline) => {
-                        const isSelected = selectedAirlines.includes(airline)
-                        const minPrice = getMinPriceByAirline(airline)
-                        return (
-                          <div key={airline}
-                            role="checkbox"
-                            aria-checked={isSelected}
-                            tabIndex={0}
-                            onClick={() => {
-                              if (isSelected) {
-                                setSelectedAirlines((prev) => prev.filter((a) => a !== airline))
-                              } else {
-                                setSelectedAirlines((prev) => [...prev, airline])
-                              }
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key !== "Enter") return
-                              setSelectedAirlines((prev) => isSelected ? prev.filter((a) => a !== airline) : [...prev, airline])
-                            }}
-                            className={`filter-row flex justify-between items-center px-3 py-2.5 rounded-xl cursor-pointer border transition-all duration-200
-                            ${isSelected
-                              ? "bg-amber-400/[0.1] border-amber-400/40 shadow-[0_0_0_1px_rgba(251,191,36,0.15)]"
-                              : "bg-white/[0.02] border-white/10 hover:bg-white/5 hover:border-white/20"}`}
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="w-8 h-8 rounded-full bg-white flex items-center justify-center overflow-hidden ring-1 ring-black/5 shrink-0">
-                                <img src={airlineLogos[airline] || "/airlines/default.png"} alt={airline} className="w-6 h-6 object-contain" />
-                              </div>
-                              <span className="text-sm">{airline}</span>
-                            </div>
-                            <div className="flex items-center gap-3">
-                              <span className="text-xs text-slate-400">
-                                {minPrice ? `₹${minPrice.toLocaleString("en-IN")}` : "--"}
-                              </span>
-                              <span className={`custom-checkbox ${isSelected ? "is-checked" : ""}`}>
-                                {isSelected && <span className="custom-checkbox-tick">✓</span>}
-                              </span>
-                            </div>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-            </div>
+    <article className={`panel group overflow-hidden transition-[border-color,box-shadow] ${selected ? "!border-amber-glow ring-4 ring-amber-glow/15" : "hover:border-line-strong"}`}>
+      <div className="grid items-center gap-x-6 gap-y-5 p-5 sm:p-6 md:grid-cols-[190px_1fr_auto]">
+        <div className="flex min-w-0 items-center gap-3"><AirlineLogo airline={f.airline} size={44} /><div className="min-w-0"><p className="font-bold leading-tight text-white">{f.airline}</p><p className="font-board mt-0.5 truncate text-[13px] text-muted">{f.flight_number} · {(f.aircraft ?? "").replace(/^(Airbus|Boeing)\s+/, "")}</p></div></div>
+        <div className="flex items-center gap-4">
+          <div><p className="num text-xl font-extrabold text-white sm:text-2xl">{formatTime(f.departure_time)}</p><p className="font-board text-sm font-semibold text-sky-signal">{f.origin}</p></div>
+          <div className="min-w-16 flex-1 text-center">
+            <p className="text-[13px] font-semibold text-muted">{f.duration}</p>
+            <div className="relative my-1.5 h-px border-t border-dashed border-line-strong"><span className="absolute -left-0.5 -top-[4px] h-[7px] w-[7px] rounded-full bg-sky-signal" /><span className="absolute -right-0.5 -top-[4px] h-[7px] w-[7px] rounded-full bg-amber-glow" /><Plane className="absolute left-[8%] top-1/2 h-4 w-4 -translate-y-1/2 rotate-45 fill-current text-sky-signal transition-[left] duration-700 [transition-timing-function:var(--ease-out)] group-hover:left-[84%]" /></div>
+            <p className={`text-[13px] font-semibold ${f.stops ? "text-muted" : "text-clear"}`}>{f.stops ? `${f.stops} stop${f.stop_airport ? ` in ${f.stop_airport}` : ""}` : "Non-stop"}</p>
           </div>
-
-          {/* FLIGHTS */}
-          <div className="col-span-1 lg:col-span-6 min-w-0 space-y-4">
-            {mode === "roundtrip" && (
-              <div className="relative inline-flex items-center p-1.5 rounded-2xl bg-[#0B1524]/90 border border-white/10 backdrop-blur-xl mb-2 shadow-[0_10px_30px_rgba(0,0,0,0.4)]">
-                <button
-                  type="button"
-                  onClick={() => switchTab("departure")}
-                  className={`relative z-10 px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors duration-200 flex items-center gap-2 cursor-pointer ${
-                    activeTab === "departure"
-                      ? "text-[#070D18]"
-                      : "text-slate-400 hover:text-white"
-                  }`}
-                >
-                  {activeTab === "departure" && (
-                    <motion.div
-                      layoutId="activeTabPill"
-                      className="absolute inset-0 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 shadow-[0_4px_16px_rgba(251,191,36,0.3)]"
-                      transition={{ type: "spring", stiffness: 400, damping: 32 }}
-                    />
-                  )}
-                  <span className="relative z-10 flex items-center gap-1.5">
-                    <span>🛫</span>
-                    <span>Departure</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-black/25 font-display font-black tracking-tight">
-                      {origin} → {destination}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!selectedDepartFlight}
-                  onClick={goToReturn}
-                  className={`relative z-10 px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors duration-200 flex items-center gap-2 cursor-pointer ${
-                    !selectedDepartFlight
-                      ? "opacity-40 cursor-not-allowed text-slate-500"
-                      : activeTab === "return"
-                      ? "text-[#070D18]"
-                      : `text-slate-400 hover:text-white ${returnTabShouldGlow ? "text-amber-300" : ""}`
-                  }`}
-                >
-                  {activeTab === "return" && (
-                    <motion.div
-                      layoutId="activeTabPill"
-                      className="absolute inset-0 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 shadow-[0_4px_16px_rgba(251,191,36,0.3)]"
-                      transition={{ type: "spring", stiffness: 400, damping: 32 }}
-                    />
-                  )}
-                  <span className="relative z-10 flex items-center gap-1.5">
-                    <span>🛬</span>
-                    <span>Return</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-black/25 font-display font-black tracking-tight">
-                      {destination} → {origin}
-                    </span>
-                    {returnTabShouldGlow && (
-                      <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping ml-1" />
-                    )}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            {/* SUMMARY CARDS */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              {summaryCards.map((card, i) => {
-                const meta = cardMeta[card.key]
-                const isSelected = sortBy === card.key
-                const airline = card.flight?.airline
-                const logoSrc = airline ? (airlineLogos[airline] || "/airlines/default.png") : null
-
+          <div className="text-right"><p className="num text-xl font-extrabold text-white sm:text-2xl">{formatTime(f.arrival_time)}{nextDay(f) && <sup className="ml-0.5 text-xs font-bold text-accent">+1</sup>}</p><p className="font-board text-sm font-semibold text-sky-signal">{f.destination}</p></div>
+        </div>
+        <div className="flex items-center justify-between gap-5 border-t border-line pt-4 md:border-l md:border-t-0 md:pl-6 md:pt-0">
+          <div className="md:text-right"><p className="num text-2xl font-extrabold text-accent">{inr(base)}</p><p className="text-[13px] text-muted">{pax > 1 ? "per traveller, all-in" : "all-in, seat included"}</p></div>
+          <button onClick={() => pick(selected ? cabin : "economy")} aria-pressed={selected} className={`btn min-w-[112px] ${selected ? "btn-dark" : "btn-primary"}`}>{selected ? <><Check className="seat-pop" /> Selected</> : "Select"}</button>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-line px-5 py-2.5 text-[13px] text-muted sm:px-6">
+        {(f.tags ?? []).filter((t) => TAG_STYLE[t]).map((t) => <span key={t} className={`chip ${TAG_STYLE[t][0]}`}>{TAG_STYLE[t][1]}{t}</span>)}
+        {f.status === "DELAYED" && <span className="chip chip-amber">Delayed</span>}
+        {f.on_time_pct != null && <span className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5" />{f.on_time_pct}% on time</span>}
+        {f.rating ? <span className="flex items-center gap-1"><Star className="h-3.5 w-3.5 fill-current text-amber-glow" />{Number(f.rating).toFixed(1)}{f.rating_count ? <span className="opacity-70">({f.rating_count})</span> : null}</span> : null}
+        <span className="flex items-center gap-1.5"><Briefcase className="h-3.5 w-3.5" />{BAGGAGE.checkInKg} + {BAGGAGE.cabinKg} kg</span>
+        {f.available_seats <= 20 && <span className="font-bold text-alert">{f.available_seats} seats left</span>}
+        <button onClick={() => setOpen(!open)} aria-expanded={open} className="ml-auto flex min-h-9 items-center gap-1 font-semibold text-sky-signal hover:underline">{open ? "Hide" : "Cabins and price details"} <ChevronDown className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`} /></button>
+      </div>
+      {open && (
+        <div className="grid gap-6 border-t border-line bg-canvas/40 p-5 sm:p-6 lg:grid-cols-[1fr_300px]">
+          <div className="min-w-0">
+            <h3 className="font-bold text-white">Choose a cabin</h3>
+            <p className="mt-1 text-[13px] text-muted">All-in price per adult. You pick the exact seat at the next step. A standard economy seat is included.</p>
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              {cabins.map((c) => {
+                const on = selected && cabin === c.cabin
                 return (
-                  <motion.button
-                    key={card.key}
-                    type="button"
-                    disabled={!card.flight}
-                    onClick={() => setSortBy(card.key)}
-                    whileHover={card.flight ? { y: -3, scale: 1.015 } : {}}
-                    whileTap={card.flight ? { scale: 0.98 } : {}}
-                    initial={{ opacity: 0, y: 12 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.35, delay: i * 0.05 }}
-                    className={`relative text-left p-3.5 sm:p-4 rounded-2xl border transition-all duration-300 overflow-hidden group cursor-pointer ${
-                      isSelected
-                        ? `bg-white/[0.08] ${meta.border} ${meta.glow}`
-                        : "bg-white/[0.03] border-white/10 hover:bg-white/[0.06] hover:border-white/20 shadow-[0_4px_20px_rgba(0,0,0,0.3)]"
-                    } ${!card.flight ? "opacity-40 cursor-not-allowed" : ""}`}
-                  >
-                    {/* Active top hairline bar */}
-                    <div
-                      className={`absolute top-0 left-0 right-0 h-[2.5px] transition-opacity duration-300 ${
-                        isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-40"
-                      }`}
-                      style={{ backgroundColor: meta.color }}
-                    />
-
-                    {/* Category Header Row */}
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-sm shrink-0">{card.icon}</span>
-                        <span className="text-xs font-bold uppercase tracking-wider text-slate-200 truncate">
-                          {card.label}
-                        </span>
-                      </div>
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${isSelected ? "animate-pulse" : "opacity-50"}`}
-                        style={{ backgroundColor: meta.color }}
-                      />
-                    </div>
-
-                    {card.flight ? (
-                      <div>
-                        {/* Price in clean, bold luxury typography */}
-                        <p className="font-display text-xl sm:text-2xl font-black text-white leading-tight">
-                          ₹{card.flight.final_price.toLocaleString("en-IN")}
-                        </p>
-
-                        {/* Airline & Duration cleanly formatted */}
-                        <div className="flex items-center gap-1.5 mt-1.5 text-slate-300 text-xs min-w-0">
-                          {logoSrc && (
-                            <div className="w-4 h-4 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0 ring-1 ring-white/10">
-                              <img src={logoSrc} alt={airline} className="w-3.5 h-3.5 object-contain" />
-                            </div>
-                          )}
-                          <span className="font-medium truncate text-[11px] text-slate-300">
-                            {airline}
-                          </span>
-                          <span className="text-slate-500">•</span>
-                          <span className="text-[11px] text-slate-400 shrink-0 font-medium">
-                            {card.flight.duration || formatDuration(getDurationMinutes(card.flight))}
-                          </span>
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-slate-500 py-2">No flights</p>
-                    )}
-                  </motion.button>
+                  <button key={c.cabin} disabled={c.free <= 0} onClick={() => pick(c.cabin)} aria-pressed={on}
+                    className={`relative rounded-2xl border p-4 text-left transition-colors disabled:opacity-50 ${on ? "border-amber-glow bg-amber-glow/10" : "border-line bg-surface hover:border-line-strong"}`}>
+                    <span className="flex items-center justify-between gap-2"><span className="font-bold text-ink">{SHORT[c.cabin]}</span><span className={`grid h-5 w-5 place-items-center rounded-full border ${on ? "border-amber-glow bg-amber-glow text-[#1a1306]" : "border-line-strong"}`}>{on && <Check className="h-3 w-3" />}</span></span>
+                    <span className="num mt-2 block text-xl font-extrabold text-white">{inr(base + c.seat)}</span>
+                    <span className="mt-1 block text-[12px] leading-snug text-muted">{c.seat ? `fare + seat ${inr(c.seat)}` : "seat included"}</span>
+                    <span className="mt-2 block text-[12px] font-semibold text-ink">{c.free > 0 ? `${c.free} free · ${c.layout}` : "Sold out"}</span>
+                  </button>
                 )
               })}
             </div>
-
-            {/* FLIGHT CARDS */}
-            <div id="flight-results" className="space-y-4">
-              {flightsLoading ? (
-                <div className="space-y-4">
-                  {[0, 1, 2].map((i) => (
-                    <div key={i} className="skeleton-card h-[220px]" style={{ animationDelay: `${i * 0.12}s` }} />
-                  ))}
-                </div>
-              ) : (
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={`${activeTab}-${sortBy}-${currentFiltered.length}`}
-                    initial={{ opacity: 0, y: 12 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -12 }}
-                    transition={{ duration: 0.25 }}
-                    className="space-y-4"
-                  >
-                    {applySort(currentFiltered).map((flight, i) => {
-                      const isThisSelected =
-                        activeTab === "departure"
-                          ? selectedDepartFlight?.id === flight.id
-                          : selectedReturnFlight?.id === flight.id
-
-                      return (
-                        <motion.div
-                          key={flight.id}
-                          initial={{ opacity: 0, y: 16 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.35, delay: Math.min(i, 6) * 0.05 }}
-                        >
-                          <FlightCard
-                            flight={{ ...flight, price: flight.final_price, passengers }}
-                            isSelected={isThisSelected}
-                            isCheapest={!!cheapestFlight && cheapestFlight.id === flight.id}
-                            onSelect={() => {
-                              if (activeTab === "departure") {
-                                selectDepartureAndAdvance(flight)
-                              } else {
-                                setSelectedReturnFlight(flight)
-                              }
-                            }}
-                          />
-                        </motion.div>
-                      )
-                    })}
-                  </motion.div>
-                </AnimatePresence>
-              )}
-
-              {!flightsLoading && currentFiltered.length === 0 && (
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.95 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="text-center text-slate-400 text-sm py-12 px-6 border border-white/10 rounded-3xl bg-white/[0.02] backdrop-blur-md"
-                >
-                  <p className="text-3xl mb-2">✈️</p>
-                  <p className="font-semibold text-white mb-1">No flights match your filters</p>
-                  <p className="text-xs text-slate-400 mb-4">Try adjusting your price range, stop count, or airline preferences.</p>
-                  <button
-                    onClick={triggerReset}
-                    className="px-4 py-2 rounded-full bg-cyan-400/10 border border-cyan-400/30 text-cyan-300 text-xs font-semibold hover:bg-cyan-400/20 transition-all cursor-pointer"
-                  >
-                    Reset all filters
-                  </button>
-                </motion.div>
-              )}
-            </div>
+            {selected && continueLabel && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-4 py-3">
+                <p className="flex items-center gap-2 text-[13px] text-muted"><ShieldCheck className="h-4 w-4 text-clear" />Your fare is held for 15 minutes once you continue.</p>
+                <button onClick={onContinue} className="pill-cta flex min-h-11 items-center gap-2 rounded-control px-5 text-[14px]">{continueLabel} <ArrowRight className="h-4 w-4" /></button>
+              </div>
+            )}
           </div>
-
-          {/* RIGHT — Price Insight */}
-          <div className="col-span-1 lg:col-span-3 min-w-0 insights-fade-in">
-            <PriceInsight flights={currentFiltered} />
-          </div>
-
+          <aside className="rounded-2xl border border-line bg-surface p-5 text-sm">
+            <h3 className="flex items-center justify-between font-bold text-white">Why this price <span className="chip">live</span></h3>
+            <dl className="mt-3 space-y-2">
+              {f.why?.reasons.map((r) => <div key={r.label} className="flex justify-between gap-3"><dt className="text-muted">{r.label}</dt><dd className={`num font-semibold ${r.pct > 0 ? "text-alert" : r.pct < 0 ? "text-clear" : "text-ink"}`}>{r.pct > 0 ? `+${r.pct}%` : `${r.pct}%`}</dd></div>)}
+              <div className="flex justify-between gap-3 border-t border-line pt-2"><dt className="font-semibold text-ink">Fare</dt><dd className="num font-semibold text-ink">{inr(f.final_price)}</dd></div>
+              <div className="flex justify-between gap-3"><dt className="text-muted">Taxes</dt><dd className="num text-ink">{inr(f.tax_amount)}</dd></div>
+              <div className="flex justify-between gap-3"><dt className="text-muted">Airport fee</dt><dd className="num text-ink">{inr(f.fee_amount)}</dd></div>
+              <div className="flex justify-between gap-3 border-t border-line pt-2"><dt className="font-bold text-ink">All-in fare</dt><dd className="num font-extrabold text-accent">{inr(base)}</dd></div>
+            </dl>
+            <p className="mt-3 text-[12px] leading-relaxed text-muted">Fares follow how full the flight is, how soon it leaves and the weekday. Gate {f.gate ?? "to be announced"}.</p>
+          </aside>
         </div>
+      )}
+    </article>
+  )
+}
 
-        {/* ✅ New: persistent proceed-to-return banner — replaces the old
-            auto-advance. Sits above the sticky price bar so both can show
-            at once without overlapping. */}
-        {showProceedBanner && selectedDepartFlight && activeTab === "departure" && (
-          <div className="proceed-banner fixed bottom-24 left-1/2 -translate-x-1/2 z-[65] w-[min(92vw,560px)] bg-gradient-to-r from-[#0D1A2C] via-[#0B1729] to-[#0D1A2C] border border-emerald-400/30 rounded-2xl px-5 py-4 shadow-[0_20px_50px_rgba(0,0,0,0.45)] ticket-edge flex items-center gap-4">
-            <span className="w-9 h-9 rounded-full bg-emerald-400/15 border border-emerald-400/30 flex items-center justify-center text-emerald-300 text-base shrink-0">✓</span>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-semibold text-white">Departure flight selected</p>
-              <p className="text-xs text-slate-400 truncate">
-                {selectedDepartFlight.airline} • {selectedDepartFlight.origin} → {selectedDepartFlight.destination}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={() => setShowProceedBanner(false)}
-                className="px-3 py-2 rounded-full text-xs text-slate-400 hover:text-white hover:bg-white/[0.05] transition-colors"
-              >
-                Later
-              </button>
-              <button
-                onClick={goToReturn}
-                className="px-4 py-2 rounded-full text-xs font-semibold pill-cta whitespace-nowrap"
-              >
-                Choose Return →
-              </button>
-            </div>
-          </div>
-        )}
+function Results() {
+  const params = useSearchParams()
+  const router = useRouter()
+  const dep = params.get("depart") ?? ""
+  const s: SearchState = {
+    origin: params.get("origin") ?? "DEL", destination: params.get("destination") ?? "BLR",
+    depart: dep >= dateIST() ? dep : dateIST(7), ret: params.get("mode") === "roundtrip" ? params.get("return") : null,
+    pax: Math.min(9, Math.max(1, Number(params.get("pax") ?? params.get("passengers")) || 1)),
+  }
+  s.children = Math.min(s.pax - 1, Math.max(0, Number(params.get("children")) || 0))
+  s.infants = Math.min(s.pax - s.children, Math.max(0, Number(params.get("infants")) || 0))
+  const key = `${s.origin}${s.destination}${s.depart}${s.ret}`
+  type Pick = { key: string; out: Flight | null; back: Flight | null; cabinOut: CabinClass; cabinBack: CabinClass }
+  const [data, setData] = useState<{ key: string; out: Flight[]; back: Flight[]; error: string | null }>({ key: "", out: [], back: [], error: null })
+  const [picked, setPicked] = useState<Pick>({ key: "", out: null, back: null, cabinOut: "economy", cabinBack: "economy" })
+  const [legTab, setLegTab] = useState<"out" | "back">("out")
+  const [editing, setEditing] = useState(false)
+  const [filters, setFilters] = useState(false)
+  const [sort, setSort] = useState<Sort>("best")
+  const [airlines, setAirlines] = useState<string[]>([])
+  const [slots, setSlots] = useState<string[]>([])
+  const [going, setGoing] = useState(false)
+  const session = useSession()
 
-        {/* STICKY BOTTOM BAR */}
-        {selectedDepartFlight && (
-          <div className="bottombar-enter fixed bottom-0 left-0 w-full bg-[#060B14]/95 backdrop-blur-2xl border-t border-white/10 px-6 py-3.5 z-50 shadow-2xl">
-            <div className="absolute top-0 left-0 right-0 h-[2px] bg-gradient-to-r from-blue-400 via-amber-400 to-amber-300" />
-            <div className="max-w-7xl mx-auto flex items-center justify-between flex-wrap gap-4">
-              <div className="flex flex-col">
-                <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-                  {mode === "roundtrip" ? (selectedReturnFlight ? "Both Flights Selected" : "Departure Selected (Choose Return)") : "Selected Flight"}
-                </span>
-                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                  <span className="text-sm font-bold text-white flex items-center gap-1.5">
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30">DEP</span>
-                    {selectedDepartFlight.airline} • {selectedDepartFlight.origin} → {selectedDepartFlight.destination}
-                  </span>
-                  {selectedReturnFlight && (
-                    <span className="text-sm font-bold text-amber-300 flex items-center gap-1.5 ml-2 pl-2 border-l border-white/20">
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">RET</span>
-                      {selectedReturnFlight.airline} • {selectedReturnFlight.origin} → {selectedReturnFlight.destination}
-                    </span>
-                  )}
-                </div>
-                <span className="text-[11px] text-amber-300/90 font-medium mt-0.5 flex items-center gap-1">
-                  <span>🪙</span> Earn +{Math.max(120, Math.round(selectedDepartFlight.final_price * 0.04))} pts · Redeem up to ₹{pointsToDiscount(userPoints)} off on payment
-                </span>
-              </div>
+  useEffect(() => {
+    const c = new AbortController()
+    const get = async (o: string, d: string, date: string) => {
+      const r = await fetch(`/api/flights?origin=${o}&destination=${d}&depart=${date}`, { signal: c.signal })
+      const j = await r.json()
+      if (!r.ok) throw new Error(j.error)
+      return j as Flight[]
+    }
+    Promise.all([get(s.origin, s.destination, s.depart), s.ret ? get(s.destination, s.origin, s.ret) : Promise.resolve([])])
+      .then(([out, back]) => setData({ key, out, back, error: null }))
+      .catch((e) => { if (!c.signal.aborted) setData({ key, out: [], back: [], error: e.message || "Flights couldn't be loaded. Please try again." }) })
+    return () => c.abort()
+  }, [key, s.origin, s.destination, s.depart, s.ret])
 
-              <div className="flex items-center gap-6">
-                <div className="text-right">
-                  <p className="text-[11px] uppercase tracking-wider text-slate-400 font-medium">
-                    {mode === "roundtrip" && !selectedReturnFlight ? "Departure Fare" : "Total Fare"}
-                  </p>
-                  <p className="font-display text-2xl font-extrabold text-amber-300 total-pop" key={selectedDepartFlight.id + (selectedReturnFlight?.id || "")}>
-                    ₹{displayedStickyTotal.toLocaleString("en-IN")}
-                  </p>
-                </div>
-                <button
-                  disabled={mode === "roundtrip" && !selectedReturnFlight}
-                  onClick={handleContinue}
-                  onMouseDown={continueRipple.spawn}
-                  className={`group relative overflow-hidden px-7 py-3 rounded-full font-bold text-sm
-                  ${mode === "roundtrip" && !selectedReturnFlight
-                    ? "bg-white/[0.08] text-slate-500 cursor-not-allowed border border-white/10"
-                    : "pill-cta hover:scale-[1.03] active:scale-[0.98] shadow-lg shadow-amber-500/20"}
-                  transition duration-200`}
-                >
-                  {continueRipple.ripples.map((rp) => (
-                    <span key={rp.id} className="ripple" style={{ left: rp.x, top: rp.y }} />
-                  ))}
-                  <span className="relative inline-flex items-center gap-2">
-                    {mode === "roundtrip" && !selectedReturnFlight ? "Select Return Flight" : "Continue to Seats"}
-                    <span className="inline-block transition-transform duration-200 group-hover:translate-x-1">→</span>
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+  const loading = data.key !== key
+  const chosen: Pick = picked.key === key ? picked : { key, out: null, back: null, cabinOut: "economy", cabinBack: "economy" }
+  const leg = s.ret ? legTab : "out"
+  const all = leg === "out" ? data.out : data.back
+  const rank = useMemo(() => new Map(all.map((f, i) => [f.id, i])), [all])
+  const list = useMemo(() => all
+    .filter((f) => (!airlines.length || airlines.includes(f.airline)) && (!slots.length || SLOTS.some((x) => slots.includes(x.id) && x.test(hour(f)))))
+    .sort((a, b) => sort === "best" ? rank.get(a.id)! - rank.get(b.id)! : sort === "price" ? allIn(a) - allIn(b) : sort === "early" ? a.departure_time.localeCompare(b.departure_time) : a.duration_minutes - b.duration_minutes), [all, airlines, slots, sort, rank])
+  const names = [...new Set(all.map((f) => f.airline))]
+  const toggle = (arr: string[], set: (v: string[]) => void, v: string) => set(arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v])
 
-        {/* subtle dim while the next page transitions in */}
-        <div className={`fixed inset-0 bg-black pointer-events-none z-[60] transition-opacity duration-300 ${navigating ? "opacity-30" : "opacity-0"}`} />
+  const select = (f: Flight, cabin: CabinClass) => {
+    if (leg === "back") return setPicked({ ...chosen, back: f, cabinBack: cabin })
+    const fresh = chosen.out?.id !== f.id
+    setPicked({ ...chosen, out: f, cabinOut: cabin })
+    if (fresh && s.ret && !chosen.back) { setLegTab("back"); window.scrollTo({ top: 0, behavior: "smooth" }) }
+  }
+  const hasBar = !!chosen.out
+  useEffect(() => {
+    if (!hasBar) return
+    document.body.dataset.bar = "1"
+    return () => { delete document.body.dataset.bar }
+  }, [hasBar])
+  const complete = chosen.out && (!s.ret || chosen.back)
+  const fare = tripFare([chosen.out, chosen.back], s.pax, s.infants)
+  const seatFor = (f: Flight | null, c: CabinClass) => (f ? cabinPrices(f).find((x) => x.cabin === c)?.seat ?? 0 : 0)
+  const upgrades = (seatFor(chosen.out, chosen.cabinOut) + seatFor(chosen.back, chosen.cabinBack)) * s.pax
+  const total = fare.total + upgrades
+  const continueLabel = complete ? (session.status === "guest" ? `Log in to book · ${inr(total)}` : `Continue · ${inr(total)}`) : s.ret && leg === "out" ? "Choose return" : null
+  const proceed = () => {
+    if (!complete) { setLegTab("back"); window.scrollTo({ top: 0, behavior: "smooth" }); return }
+    setGoing(true)
+    sessionStorage.setItem("navigo:checkoutSelection", JSON.stringify({
+      departFlight: chosen.out, returnFlight: s.ret ? chosen.back : null, passengers: s.pax, children: s.children, infants: s.infants, mode: s.ret ? "roundtrip" : "oneway",
+      totalPrice: fare.base, origin: s.origin, destination: s.destination, savedAt: timestamp(), cabin: chosen.cabinOut,
+    }))
+    // Browse freely, but sign in once a flight is chosen, so saved travellers fill in and the booking is saved to the account.
+    router.push(session.status === "user" ? "/checkout/passengers" : "/login?next=/checkout/passengers&reason=book")
+  }
+  const changeDate = (d: string) => {
+    if (leg === "back") return router.replace(searchUrl({ ...s, ret: d < s.depart ? s.depart : d }), { scroll: false })
+    router.replace(searchUrl({ ...s, depart: d, ret: s.ret && s.ret < d ? d : s.ret }), { scroll: false })
+  }
+  const [o, d] = leg === "out" ? [s.origin, s.destination] : [s.destination, s.origin]
+  const date = leg === "out" ? s.depart : s.ret!
 
-      </div>
+  // Sort tabs show the value behind each choice.
+  const best = all[0]
+  const cheapest = all.length ? all.reduce((a, b) => (allIn(b) < allIn(a) ? b : a)) : null
+  const fastest = all.length ? all.reduce((a, b) => (b.duration_minutes < a.duration_minutes ? b : a)) : null
+  const earliest = all.length ? all.reduce((a, b) => (b.departure_time < a.departure_time ? b : a)) : null
+  const nFast = fastest ? all.filter((f) => f.duration_minutes === fastest.duration_minutes).length : 0
+  const TABS: [Sort, string, string][] = [
+    ["best", "Best", best ? `${inr(allIn(best))} · ${best.duration}` : ""],
+    ["price", "Cheapest", cheapest ? `${inr(allIn(cheapest))} · ${cheapest.airline}` : ""],
+    ["fast", "Fastest", fastest ? `${fastest.duration}${nFast > 1 ? ` · ${nFast} flights` : ` · ${fastest.airline}`}` : ""],
+    ["early", "Earliest", earliest ? `${formatTime(earliest.departure_time)} · ${earliest.airline}` : ""],
+  ]
+  const stepUp = all[0]?.why?.stepUp
 
-      <style jsx global>{`
-        @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@700;800&display=swap');
-
-        /* Bold sans for prices/city codes/times — same font used across
-           the checkout flow, so this results page matches instead of
-           defaulting to plain system text. */
-        .font-display { font-family: 'Manrope', ui-sans-serif, system-ui, sans-serif; letter-spacing: -0.01em; }
-
-        /* Hairline ticket border, echoing the boarding-pass edge used on
-           every other card in the app. */
-        .ticket-edge { position: relative; }
-        .ticket-edge::before {
-          content: "";
-          position: absolute;
-          inset: 3px;
-          border: 1px solid rgba(212,175,55,0.10);
-          border-radius: inherit;
-          pointer-events: none;
-        }
-
-        /* Blue → gold pill CTA — identical to the seats/passengers pages
-           so the primary action looks the same at every step. */
-        .pill-cta {
-          background: linear-gradient(90deg, #38BDF8 0%, #60A5FA 30%, #D4AF37 70%, #FBBF24 100%);
-          color: #060B14;
-          box-shadow: 0 8px 30px rgba(56,189,248,0.18), 0 8px 30px rgba(251,191,36,0.18);
-        }
-        .pill-cta:hover { filter: brightness(1.06); }
-
-        /* Custom radio/checkbox — replaces the native browser controls
-           (plain white circle/box) that read as a leftover default-HTML
-           element rather than part of this design. */
-        .custom-radio {
-          width: 18px; height: 18px;
-          border-radius: 50%;
-          border: 2px solid rgba(255,255,255,0.22);
-          display: flex; align-items: center; justify-content: center;
-          flex-shrink: 0;
-          transition: border-color 0.2s;
-        }
-        .custom-radio.is-checked { border-color: #FBBF24; }
-        .custom-radio-dot {
-          width: 8px; height: 8px;
-          border-radius: 50%;
-          background: #FBBF24;
-          transform: scale(0);
-          transition: transform 0.18s cubic-bezier(0.34,1.56,0.64,1);
-        }
-        .custom-radio.is-checked .custom-radio-dot { transform: scale(1); }
-
-        .custom-checkbox {
-          width: 18px; height: 18px;
-          border-radius: 6px;
-          border: 2px solid rgba(255,255,255,0.22);
-          display: flex; align-items: center; justify-content: center;
-          flex-shrink: 0;
-          transition: border-color 0.2s, background 0.2s;
-        }
-        .custom-checkbox.is-checked { border-color: #FBBF24; background: #FBBF24; }
-        .custom-checkbox-tick {
-          font-size: 12px;
-          font-weight: 800;
-          color: #060B14;
-          line-height: 1;
-          animation: checkboxPop 220ms cubic-bezier(0.34,1.56,0.64,1);
-        }
-        @keyframes checkboxPop { from { transform: scale(0); } to { transform: scale(1); } }
-
-        .filter-row:active { transform: scale(0.99); }
-
-        /* Staggered fade-up entrance — used on the summary cards and
-           flight card list so the page feels alive on load instead of
-           everything snapping in at once. */
-        @keyframes fadeUpIn {
-          from { opacity: 0; transform: translateY(14px); }
-          to   { opacity: 1; transform: translateY(0); }
-        }
-        .fade-up {
-          animation: fadeUpIn 0.5s ease-out both;
-        }
-
-        /* ── Page-level entrance — fade + slight zoom ── */
-        /* Opacity only — no transform here. A transform on the root
-           wrapper (even a settled scale(1)) creates a new CSS containing
-           block, which silently breaks position:fixed for every
-           descendant — that's why the sticky price bar and the flight
-           details modal were rendering relative to this div instead of
-           the actual viewport. */
-        .page-enter { opacity: 0; transition: opacity 0.5s ease-out; }
-        .page-enter.is-mounted { opacity: 1; }
-
-        /* ── Top search-summary bar — slide down on load ── */
-        @keyframes topbarSlideDown {
-          from { opacity: 0; transform: translateY(-16px); }
-          to   { opacity: 1; transform: translateY(0); }
-        }
-        .topbar-enter { animation: topbarSlideDown 0.55s ease-out 0.05s both; }
-
-        /* ── Filters panel — slides in from the left ── */
-        @keyframes slideInLeft {
-          from { opacity: 0; transform: translateX(-24px); }
-          to   { opacity: 1; transform: translateX(0); }
-        }
-        .filters-slide-in { animation: slideInLeft 0.55s ease-out 0.1s both; }
-
-        /* ── Right insights panel — fade + slight scale ── */
-        @keyframes fadeScaleIn {
-          from { opacity: 0; transform: scale(0.95); }
-          to   { opacity: 1; transform: scale(1); }
-        }
-        .insights-fade-in { animation: fadeScaleIn 0.55s ease-out 0.2s both; }
-
-        /* ── Reset button — subtle shake + spin on click ── */
-        @keyframes resetShakeKf {
-          0%, 100% { transform: translateX(0); }
-          20% { transform: translateX(-3px); }
-          40% { transform: translateX(3px); }
-          60% { transform: translateX(-2px); }
-          80% { transform: translateX(2px); }
-        }
-        .reset-shake { animation: resetShakeKf 400ms ease-in-out; }
-        .reset-spin { display: inline-block; animation: spin 400ms linear; }
-        @keyframes spin { to { transform: rotate(360deg); } }
-
-        /* ── Real click-position ripple ── */
-        .ripple {
-          position: absolute;
-          width: 12px; height: 12px;
-          border-radius: 50%;
-          background: rgba(255,255,255,0.5);
-          transform: translate(-50%, -50%) scale(0);
-          pointer-events: none;
-          animation: rippleExpand 650ms ease-out forwards;
-        }
-        @keyframes rippleExpand {
-          to { transform: translate(-50%, -50%) scale(16); opacity: 0; }
-        }
-
-        /* ── Sticky bottom bar — slides up when a flight is selected ── */
-        @keyframes bottombarSlideUp {
-          from { opacity: 0; transform: translateY(100%); }
-          to   { opacity: 1; transform: translateY(0); }
-        }
-        .bottombar-enter { animation: bottombarSlideUp 0.4s cubic-bezier(0.22,1,0.36,1) both; }
-
-        /* ── Total price — scale-pop emphasis whenever it changes ── */
-        @keyframes totalPop {
-          0% { transform: scale(0.85); opacity: 0.6; }
-          60% { transform: scale(1.08); opacity: 1; }
-          100% { transform: scale(1); opacity: 1; }
-        }
-        .total-pop { animation: totalPop 380ms cubic-bezier(0.34,1.56,0.64,1); }
-
-        /* ── Skeleton shimmer loading cards (replaces the misleading
-           "No flights match" flash that used to show during the initial
-           fetch, before any data had arrived) ── */
-        .skeleton-card {
-          background: linear-gradient(120deg, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0.07) 50%, rgba(255,255,255,0.03) 100%);
-          background-size: 200% 100%;
-          animation: skeletonShimmer 1.6s ease-in-out infinite;
-          border-radius: 28px;
-        }
-        @keyframes skeletonShimmer {
-          0% { background-position: 200% 0; }
-          100% { background-position: -200% 0; }
-        }
-
-        /* ── Native cross-page View Transition (Chrome/Edge; other
-           browsers fall back to a plain navigation automatically) ── */
-        ::view-transition-old(root) {
-          animation: viewOutLeft 320ms cubic-bezier(0.4,0,0.2,1) both;
-        }
-        ::view-transition-new(root) {
-          animation: viewInRight 380ms cubic-bezier(0.22,1,0.36,1) both;
-        }
-        @keyframes viewOutLeft { to { opacity: 0; transform: translateX(-3%); } }
-        @keyframes viewInRight { from { opacity: 0; transform: translateX(3%); } to { opacity: 1; transform: translateX(0); } }
-
-        /* ── Proceed-to-return banner — slides up, stays until dismissed ── */
-        @keyframes proceedBannerIn {
-          from { opacity: 0; transform: translate(-50%, 16px); }
-          to   { opacity: 1; transform: translate(-50%, 0); }
-        }
-        .proceed-banner { animation: proceedBannerIn 0.35s cubic-bezier(0.22,1,0.36,1) both; }
-
-        
-        @keyframes tabGlowPulse {
-          0%, 100% { box-shadow: 0 0 0 0 rgba(251,191,36,0.4); }
-          50% { box-shadow: 0 0 0 7px rgba(251,191,36,0); }
-        }
-        .tab-glow { animation: tabGlowPulse 1.7s ease-in-out infinite; }
-
-        @media (prefers-reduced-motion: reduce) {
-          .fade-up, .custom-radio-dot, .custom-checkbox-tick,
-          .page-enter, .topbar-enter, .filters-slide-in, .insights-fade-in,
-          .reset-shake, .reset-spin, .ripple, .bottombar-enter, .total-pop,
-          .skeleton-card, .proceed-banner, .tab-glow {
-            animation: none !important; transition: none !important;
-          }
-          .page-enter { opacity: 1; transform: none; }
-        }
-      `}</style>
+  const Filters = (
+    <div className="space-y-7">
+      <fieldset><legend className="mb-3 text-[13px] font-bold text-muted">Departure time</legend>{SLOTS.map((x) => { const n = all.filter((f) => x.test(hour(f))).length; return <label key={x.id} className={`flex min-h-10 items-center gap-3 text-[15px] ${n ? "cursor-pointer text-ink" : "text-muted opacity-60"}`}><input type="checkbox" disabled={!n} checked={slots.includes(x.id)} onChange={() => toggle(slots, setSlots, x.id)} className="h-[18px] w-[18px] accent-amber-400" /><span className="flex-1">{x.label}</span><span className="num text-sm text-muted">{n}</span></label> })}</fieldset>
+      {names.length > 1 && <fieldset><legend className="mb-3 text-[13px] font-bold text-muted">Airline</legend>{names.map((n) => <label key={n} className="flex min-h-10 cursor-pointer items-center gap-3 text-[15px] text-ink"><input type="checkbox" checked={airlines.includes(n)} onChange={() => toggle(airlines, setAirlines, n)} className="h-[18px] w-[18px] accent-amber-400" /><span className="flex-1 truncate">{n}</span><span className="num text-sm text-muted">{inr(Math.min(...all.filter((f) => f.airline === n).map(allIn)))}</span></label>)}</fieldset>}
+      {(airlines.length > 0 || slots.length > 0) && <button onClick={() => { setAirlines([]); setSlots([]) }} className="btn btn-ghost btn-sm !px-0 text-sky-signal">Reset filters</button>}
     </div>
   )
+
+  return (
+    <Shell>
+      <div className="mb-4">
+        {editing ? <SearchBox key={key} initial={s} onSearch={() => { setEditing(false); setLegTab("out") }} /> : (
+          <div className="panel flex flex-wrap items-center gap-x-6 gap-y-3 px-5 py-4 sm:px-6">
+            <h1 className="flex min-w-0 items-center gap-3 text-xl font-extrabold tracking-tight text-white sm:text-2xl">
+              <span className="truncate">{cityName(s.origin)}</span><ArrowRight className="h-5 w-5 shrink-0 text-sky-signal" /><span className="truncate">{cityName(s.destination)}</span>
+              <span className="font-board text-[13px] font-semibold text-muted max-sm:hidden">{s.origin}–{s.destination}</span>
+            </h1>
+            <span className="flex items-center gap-2.5 border-line sm:border-l sm:pl-6"><CalendarDays className="h-[18px] w-[18px] text-sky-signal" /><span><span className="block text-[12px] text-muted">{s.ret ? "Depart and return" : "Depart"}</span><span className="block text-[15px] font-bold text-ink">{formatDate(s.depart, { weekday: "short", day: "numeric", month: "short" })}{s.ret && ` – ${formatDate(s.ret, { weekday: "short", day: "numeric", month: "short" })}`}</span></span></span>
+            <span className="flex items-center gap-2.5 border-line sm:border-l sm:pl-6"><Users className="h-[18px] w-[18px] text-sky-signal" /><span><span className="block text-[12px] text-muted">Travellers</span><span className="block text-[15px] font-bold text-ink">{travellersLabel(s.pax, s.children, s.infants)}</span></span></span>
+            <button onClick={() => setEditing(true)} className="btn btn-quiet ml-auto"><PencilLine /> Modify</button>
+          </div>
+        )}
+      </div>
+
+      {s.ret && (
+        <div role="tablist" aria-label="Flight direction" className="mb-4 grid grid-cols-2 gap-2">
+          {(["out", "back"] as const).map((t) => {
+            const f = chosen[t]
+            return (
+              <button key={t} role="tab" aria-selected={leg === t} onClick={() => setLegTab(t)} className={`rounded-2xl border px-4 py-3 text-left transition-colors ${leg === t ? "border-amber-glow bg-surface" : "border-line bg-surface/60 hover:border-line-strong"}`}>
+                <span className="block text-[13px] font-semibold text-muted">{t === "out" ? `Departing, ${s.origin} to ${s.destination}` : `Return, ${s.destination} to ${s.origin}`}</span>
+                <span className="block truncate font-bold text-white">{f ? <>{f.airline}, {formatTime(f.departure_time)} <span className="num text-accent">{inr(allIn(f))}</span></> : `Choose for ${formatDate(t === "out" ? s.depart : s.ret, { day: "numeric", month: "short" })}`}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+      <DateRibbon s={{ ...s, origin: o, destination: d }} date={date} onPick={changeDate} />
+
+      {!loading && stepUp && all[0] && (
+        <div className="mb-6 flex items-start gap-3.5 rounded-2xl border border-amber-glow/50 bg-surface px-5 py-4 text-sm text-ink shadow-sm">
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-amber-glow text-[#1a1306]"><TrendingUp className="h-[18px] w-[18px]" /></span>
+          <span><b className="block text-[15px]">Fares on this date step up in {stepUp.inDays === 1 ? "1 day" : `${stepUp.inDays} days`}</b><span className="text-muted">Navigo fares rise as departure gets closer. If no more seats sell, they go up about <b className="text-ink">{stepUp.pct}%</b>. Your price holds for 15 minutes once you start booking.</span></span>
+        </div>
+      )}
+
+      <div className="grid gap-6 pb-28 lg:grid-cols-[260px_1fr]">
+        <aside className="max-lg:hidden"><div className="panel sticky top-[100px] p-6"><h2 className="mb-5 text-lg font-bold text-white">Filters</h2>{Filters}</div></aside>
+        <section aria-live="polite" aria-busy={loading} className="min-w-0">
+          {!loading && all.length > 0 && (
+            <div role="tablist" aria-label="Sort flights" className="mb-3 grid grid-cols-2 gap-1 rounded-2xl border border-line bg-surface/70 p-1 md:grid-cols-4">
+              {TABS.map(([v, l, sub]) => (
+                <button key={v} role="tab" aria-selected={sort === v} onClick={() => setSort(v)} className={`relative rounded-[12px] px-4 py-2.5 text-left transition-colors ${sort === v ? "" : "hover:bg-raised/60"}`}>
+                  {sort === v && <motion.span layoutId="sort-pill" transition={{ type: "spring", duration: 0.4, bounce: 0.15 }} className="absolute inset-0 rounded-[12px] bg-surface shadow-[var(--panel-shadow)] ring-1 ring-line" />}
+                  <span className={`relative block text-[15px] font-bold ${sort === v ? "text-accent" : "text-ink"}`}>{l}</span>
+                  <span className="num relative block truncate text-[12px] text-muted">{sub}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {!loading && list.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
+              <p><b className="text-ink">{list.length} {list.length === 1 ? "flight" : "flights"}</b>{all.every((f) => !f.stops) ? ", all non-stop" : ""}. Prices are per adult, all-in.</p>
+              <p className="flex items-center gap-1.5"><Info className="h-3.5 w-3.5" />Standard seat included. Pick it at the seat step.</p>
+            </div>
+          )}
+          <button onClick={() => setFilters(!filters)} aria-expanded={filters} className="btn btn-quiet btn-sm mb-4 lg:hidden"><SlidersHorizontal /> Filters</button>
+          {filters && <div className="panel mb-5 p-5 lg:hidden">{Filters}</div>}
+          {loading ? (
+            <div className="space-y-4" role="status">
+              <div className="panel flex items-center gap-4 px-5 py-4">
+                <span className="font-board text-sm font-bold text-sky-signal">{o}</span>
+                <div className="relative h-6 flex-1"><div className="absolute inset-x-0 top-1/2 border-t-2 border-dashed border-line-strong" /><PlaneTakeoff className="absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 text-accent" style={{ animation: "fly-across 1.6s var(--ease-out) infinite" }} /></div>
+                <span className="font-board text-sm font-bold text-accent">{d}</span>
+                <span className="text-sm font-semibold text-muted max-sm:hidden">Finding the best fares</span>
+              </div>
+              {[0, 1, 2].map((i) => <div key={i} className="skeleton h-[148px] !rounded-panel" style={{ animationDelay: `${i * 120}ms` }} />)}
+            </div>
+          )
+            : data.error ? <Notice>{data.error}</Notice>
+            : all.length === 0 ? <div className="panel"><Empty icon={<PlaneTakeoff />} title="No flights left on this date">Pick another date above, or change your cities.</Empty></div>
+            : list.length === 0 ? <div className="panel"><Empty icon={<Clock />} title="No flights match your filters" action={<button onClick={() => { setAirlines([]); setSlots([]) }} className="btn btn-quiet">Clear filters</button>}>There are {all.length} flights on this date without them.</Empty></div>
+            : <div className="space-y-4">{list.map((f, i) => {
+              const sel = chosen[leg]?.id === f.id
+              return <div key={f.id + key} className="rise" style={{ animationDelay: `${Math.min(i, 8) * 55}ms` }}><FlightRow f={f} pax={s.pax} selected={sel} cabin={leg === "out" ? chosen.cabinOut : chosen.cabinBack} onSelect={(c) => select(f, c)} onContinue={proceed} continueLabel={sel ? continueLabel : null} /></div>
+            })}</div>}
+        </section>
+      </div>
+
+      {chosen.out && (
+        <div className="slide-up fixed inset-x-0 bottom-0 z-40 border-t border-line-strong bg-surface/95 shadow-[0_-12px_30px_-18px_rgb(15_23_42/0.35)] backdrop-blur-xl">
+          <div className="mx-auto flex max-w-[1248px] items-center justify-between gap-4 px-4 py-3 sm:px-6">
+            <div className="min-w-0">
+              <p className="truncate text-sm text-muted">{chosen.out.airline} {chosen.out.flight_number}{chosen.cabinOut !== "economy" && ` (${CABIN_LABEL[chosen.cabinOut]})`}{chosen.back && `, then ${chosen.back.airline} ${chosen.back.flight_number}${chosen.cabinBack !== "economy" ? ` (${CABIN_LABEL[chosen.cabinBack]})` : ""}`}</p>
+              <p className="num text-xl font-extrabold text-white sm:text-2xl">{inr(total)} <span className="text-[13px] font-semibold text-muted max-sm:hidden">for {travellersLabel(s.pax, s.children, s.infants)}, all-in{upgrades ? `, with ${inr(upgrades)} in seat upgrades` : ""}</span></p>
+            </div>
+            <button onClick={proceed} disabled={going} className="pill-cta flex min-h-12 shrink-0 items-center gap-2 rounded-control px-6 sm:px-8">{going && <Spinner className="h-4 w-4" />}{complete ? (session.status === "guest" ? "Log in to book" : `Continue ${inr(total)}`) : "Choose return"}{complete && <ArrowRight className="h-4 w-4" />}</button>
+          </div>
+        </div>
+      )}
+    </Shell>
+  )
+}
+
+export default function FlightsPage() {
+  return <Suspense fallback={<Shell><Loading label="Finding flights" /></Shell>}><Results /></Suspense>
 }

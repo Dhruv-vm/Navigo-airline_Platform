@@ -1,13 +1,18 @@
-import { supabase } from "@/lib/supabase"
+import { getJwtSecret } from "@/lib/secret"
+import { db } from "@/lib/db"
 import { NextResponse } from "next/server"
 import bcrypt from "bcryptjs"
 import jwt from "jsonwebtoken"
-import { verifyAdminCredentials } from "@/lib/admin-auth"
+import { signAdminToken, verifyAdminCredentials } from "@/lib/admin-auth"
+import { LIMITS, clientIp, limit } from "@/lib/rate-limit"
+import { ADMIN_COOKIE, ADMIN_MAX_AGE, USER_COOKIE, USER_MAX_AGE, setSessionCookie } from "@/lib/auth-cookie"
 
 export async function POST(req: Request) {
   try {
     const body = await req.json()
     const { email, password } = body
+    const blocked = await limit([["login-ip", clientIp(req), LIMITS.loginIp, LIMITS.loginWindow], ["login-email", String(email || ""), LIMITS.loginEmail, LIMITS.loginWindow]])
+    if (blocked) return blocked
 
     if (!email || !password) {
       return NextResponse.json({ error: "Email and password are required" }, { status: 400 })
@@ -16,38 +21,28 @@ export async function POST(req: Request) {
     // 🌟 1️⃣ CHECK ADMIN CREDENTIALS FIRST
     const adminUser = verifyAdminCredentials(email, password)
     if (adminUser) {
-      const token = jwt.sign(
-        {
-          userId: adminUser.id,
-          email: adminUser.email,
-          role: adminUser.role,
-          isAdmin: true,
-        },
-        process.env.JWT_SECRET || "navigo_jwt_secret_token_2026",
-        { expiresIn: "7d" }
-      )
+      const token = signAdminToken(adminUser)
 
-      return NextResponse.json({
+      return setSessionCookie(NextResponse.json({
         message: "Admin authentication successful",
         isAdmin: true,
         role: adminUser.role,
         admin: adminUser,
-        token,
         user: {
           id: adminUser.id,
           name: adminUser.name,
           email: adminUser.email,
           role: adminUser.role,
         },
-      })
+      }), ADMIN_COOKIE, token, ADMIN_MAX_AGE)
     }
 
     // 2️⃣ FIND STANDARD PASSENGER USER IN DATABASE
     const cleanEmail = email.trim().toLowerCase()
-    const { data: user, error } = await supabase
+    const { data: user, error } = await db
       .from("users")
       .select("id, name, email, password")
-      .ilike("email", cleanEmail)
+      .eq("email", cleanEmail)
       .maybeSingle()
 
     if (error || !user) {
@@ -68,7 +63,7 @@ export async function POST(req: Request) {
     }
 
     // 3️⃣ CREATE TOKEN
-    const secret = process.env.JWT_SECRET || "navigo_jwt_secret_token_2026"
+    const secret = getJwtSecret()
     const token = jwt.sign(
       {
         userId: user.id,
@@ -79,17 +74,16 @@ export async function POST(req: Request) {
     )
 
     // 4️⃣ RETURN RESPONSE
-    return NextResponse.json({
+    return setSessionCookie(NextResponse.json({
       message: "Login successful",
-      token,
       user: {
         id: user.id,
         name: user.name,
         email: user.email,
       },
-    })
+    }), USER_COOKIE, token, USER_MAX_AGE)
 
-  } catch (err: any) {
+  } catch {
     console.error("Login server error")
     return NextResponse.json(
       { error: "An unexpected error occurred during login" },

@@ -38,12 +38,8 @@ export function PseudoBarcode({
   const widths = useMemo(() => generateBarWidths(seed), [seed])
   const totalWidth = widths.reduce((sum, w) => sum + w + 1, 0)
 
-  let x = 0
-  const bars = widths.map((w, i) => {
-    const bar = <rect key={i} x={x} y={0} width={w} height={height} fill={barColor} />
-    x += w + 1
-    return bar
-  })
+  const starts = widths.reduce<number[]>((acc, w, i) => [...acc, i ? acc[i - 1] + widths[i - 1] + 1 : 0], [])
+  const bars = widths.map((w, i) => <rect key={i} x={starts[i]} y={0} width={w} height={height} fill={barColor} />)
 
   return (
     <svg

@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server"
 import bcrypt from "bcryptjs"
-import { supabase } from "@/lib/supabase"
+import { db } from "@/lib/db"
+import { LIMITS, clientIp, limit } from "@/lib/rate-limit"
 
 export async function POST(req: Request) {
+  const blocked = await limit([["reset-ip", clientIp(req), LIMITS.resetIp, LIMITS.resetWindow]])
+  if (blocked) return blocked
   try {
     const { token, password } = await req.json()
 
@@ -13,8 +16,12 @@ export async function POST(req: Request) {
       )
     }
 
-    // 🔍 Find user with token
-    const { data: user, error } = await supabase
+    if (String(password).length < 8) {
+      return NextResponse.json({ error: "Use a password with at least 8 characters" }, { status: 400 })
+    }
+
+    // Find user with token
+    const { data: user, error } = await db
       .from("users")
       .select("id, reset_token_expiry")
       .eq("reset_token", token)
@@ -38,7 +45,7 @@ export async function POST(req: Request) {
     const hashedPassword = await bcrypt.hash(password, 10)
 
     // ✅ Update password + remove token
-    const { error: updateError } = await supabase
+    const { error: updateError } = await db
       .from("users")
       .update({
         password: hashedPassword,
@@ -58,7 +65,7 @@ export async function POST(req: Request) {
       message: "Password reset successful",
     })
 
-  } catch (err) {
+  } catch {
     return NextResponse.json(
       { error: "Server error" },
       { status: 500 }

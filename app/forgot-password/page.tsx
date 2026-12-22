@@ -1,70 +1,29 @@
 "use client"
 
 import { useState } from "react"
+import Link from "next/link"
+import AuthShell from "@/components/auth-shell"
+import { Notice, Spinner } from "@/components/ui/kit"
 
-export default function ForgotPasswordPage() {
+export default function ForgotPassword() {
   const [email, setEmail] = useState("")
-  const [message, setMessage] = useState("")
-  const [loading, setLoading] = useState(false)
-
-  const handleReset = async () => {
-    setLoading(true)
-    setMessage("")
-
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ tone: "alert" | "clear"; text: string } | null>(null)
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault(); setBusy(true); setMsg(null)
     try {
-      const res = await fetch("/api/auth/forgot-password", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ email }),
-      })
-
-      const data = await res.json()
-
-      setMessage(data.message || "Check your email")
-    } catch {
-      setMessage("Something went wrong")
-    }
-
-    setLoading(false)
+      const res = await fetch("/api/auth/forgot-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }) })
+      const d = await res.json()
+      setMsg(res.ok ? { tone: "clear", text: d.message } : { tone: "alert", text: d.error })
+    } catch { setMsg({ tone: "alert", text: "The request couldn't be sent. Please try again." }) } finally { setBusy(false) }
   }
-
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[#020617] text-white">
-
-      <div className="w-full max-w-md p-8 rounded-2xl bg-white/5 backdrop-blur-xl border border-white/10">
-
-        <h2 className="text-2xl font-bold mb-3">
-          Reset Password
-        </h2>
-
-        <p className="text-gray-400 mb-6">
-          Enter your email to receive reset instructions
-        </p>
-
-        <input
-          type="email"
-          placeholder="Enter your email"
-          className="w-full mb-4 p-3 rounded-lg bg-black/40 border border-white/10 outline-none"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-        />
-
-        <button
-          onClick={handleReset}
-          className="w-full py-3 rounded-lg bg-gradient-to-r from-blue-500 via-cyan-400 to-yellow-400 text-black font-semibold"
-        >
-          {loading ? "Sending..." : "Send Reset Link"}
-        </button>
-
-        {message && (
-          <p className="mt-4 text-sm text-gray-300">
-            {message}
-          </p>
-        )}
-      </div>
-    </div>
+    <AuthShell title="Reset your password" subtitle="Enter your account email. The reset link works for 15 minutes." footer={<Link href="/login" className="font-bold text-accent hover:underline">Back to log in</Link>}>
+      <form onSubmit={submit} className="space-y-5">
+        {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
+        <div><label className="label" htmlFor="email">Email</label><input id="email" type="email" required autoComplete="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} /></div>
+        <button disabled={busy} className="btn btn-primary w-full">{busy && <Spinner />} Send reset link</button>
+      </form>
+    </AuthShell>
   )
 }
-

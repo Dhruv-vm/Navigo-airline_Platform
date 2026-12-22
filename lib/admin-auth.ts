@@ -1,321 +1,77 @@
+// Server-only admin identity, authorisation and audit trail.
+import crypto from "crypto"
 import jwt from "jsonwebtoken"
+import { NextResponse } from "next/server"
+import { query } from "@/lib/db"
+import { getJwtSecret } from "@/lib/secret"
+import { ADMIN_ROLES_META, hasAdminPermission, type AdminModule, type AdminRole } from "@/lib/admin-roles"
+import { ADMIN_COOKIE, sessionToken } from "@/lib/auth-cookie"
 
-export type AdminRole =
-  | "SUPER_ADMIN"
-  | "FLIGHT_OPERATIONS"
-  | "BOOKING_AGENT"
-  | "FINANCE"
-  | "GATE_STAFF"
+export type { AdminRole } from "@/lib/admin-roles"
+export type AdminIdentity = { id: string; name: string; email: string; role: AdminRole }
 
-export interface AdminUser {
-  id: string
-  name: string
-  email: string
-  role: AdminRole
-  badgeNumber: string
-  department: string
-  lastActive: string
-}
-
-export const DEMO_ADMIN_ACCOUNTS = [
-  {
-    id: "adm-dhruv",
-    name: "Dhruv Sharma",
-    email: "admin@navigo.app",
-    role: "SUPER_ADMIN" as AdminRole,
-    badgeNumber: "NVG-SA-001",
-    department: "Executive & Systems Command",
-    password: "admin",
-  },
-  {
-    id: "adm-ops",
-    name: "Flight Controller Singh",
-    email: "ops@navigo.app",
-    role: "FLIGHT_OPERATIONS" as AdminRole,
-    badgeNumber: "NVG-OPS-102",
-    department: "Air Traffic & Route Scheduling",
-    password: "admin",
-  },
-  {
-    id: "adm-agent",
-    name: "Reservations Agent Rao",
-    email: "agent@navigo.app",
-    role: "BOOKING_AGENT" as AdminRole,
-    badgeNumber: "NVG-RES-304",
-    department: "Passenger Services & Manifests",
-    password: "admin",
-  },
-  {
-    id: "adm-finance",
-    name: "Finance Controller Kapoor",
-    email: "finance@navigo.app",
-    role: "FINANCE" as AdminRole,
-    badgeNumber: "NVG-FIN-401",
-    department: "Revenue & Escrow Settlement",
-    password: "admin",
-  },
-  {
-    id: "adm-gate",
-    name: "Gate Officer Verma",
-    email: "gate@navigo.app",
-    role: "GATE_STAFF" as AdminRole,
-    badgeNumber: "NVG-SEC-809",
-    department: "DigiYatra E-Gate Clearance",
-    password: "admin",
-  },
+export const ADMIN_ACCOUNTS: AdminIdentity[] = [
+  { id: "adm-dhruv", name: "Dhruv", email: "admin@navigo.app", role: "SUPER_ADMIN" },
+  { id: "adm-ops", name: "Flight Operations", email: "ops@navigo.app", role: "FLIGHT_OPERATIONS" },
+  { id: "adm-agent", name: "Reservations Desk", email: "agent@navigo.app", role: "BOOKING_AGENT" },
+  { id: "adm-finance", name: "Finance Desk", email: "finance@navigo.app", role: "FINANCE" },
+  { id: "adm-gate", name: "Gate Desk", email: "gate@navigo.app", role: "GATE_STAFF" },
 ]
 
-export function verifyAdminCredentials(email: string, pass: string) {
-  const account = DEMO_ADMIN_ACCOUNTS.find(
-    (a) => a.email.toLowerCase() === email.trim().toLowerCase() && a.password === pass.trim()
-  )
-  if (!account) return null
-  return {
-    id: account.id,
-    name: account.name,
-    email: account.email,
-    role: account.role,
-    badgeNumber: account.badgeNumber,
-    department: account.department,
-    lastActive: new Date().toISOString(),
-  }
+const isProduction = process.env.NODE_ENV === "production"
+/** One-click role logins: always in development, in production only if ALLOW_DEMO_ADMIN=true. */
+export const demoAdminEnabled = () => !isProduction || process.env.ALLOW_DEMO_ADMIN === "true"
+
+/** Password comes from ADMIN_PASSWORD. "admin" works only where demo logins are enabled. */
+export function verifyAdminCredentials(email: string, password: string): AdminIdentity | null {
+  const account = ADMIN_ACCOUNTS.find((a) => a.email === email.trim().toLowerCase())
+  const expected = process.env.ADMIN_PASSWORD || (demoAdminEnabled() ? "admin" : "")
+  if (!account || !expected) return null
+  const hash = (s: string) => crypto.createHash("sha256").update(s).digest()
+  return crypto.timingSafeEqual(hash(password), hash(expected)) ? account : null
 }
 
-/**
- * Strictly validates admin authorization from an incoming API request.
- * Requires a cryptographically verified Admin JWT in the Authorization Bearer header.
- * Rejects unauthenticated, expired, forged, or regular-user tokens.
- * Client-controlled headers (x-admin-role, referer) are strictly disallowed.
- */
-export function getAdminFromRequest(req: Request): {
-  id: string
-  name: string
-  email: string
-  role: AdminRole
-} | null {
-  const authHeader = req.headers.get("authorization")
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return null
-  }
+export const signAdminToken = (a: AdminIdentity) =>
+  jwt.sign({ userId: a.id, email: a.email, role: a.role, name: a.name, isAdmin: true }, getJwtSecret(), { expiresIn: "12h" })
 
-  const token = authHeader.slice("Bearer ".length).trim()
+export function getAdminFromRequest(req: Request): AdminIdentity | null {
+  const token = sessionToken(req, ADMIN_COOKIE)
   if (!token) return null
-
   try {
-    const secret = process.env.JWT_SECRET || "navigo_jwt_secret_token_2026"
-    const decoded = jwt.verify(token, secret) as any
-
-    // Must be an authentic admin identity:
-    // 1. Must have isAdmin === true
-    // 2. Must possess an authentic recognized AdminRole
-    if (!decoded || decoded.isAdmin !== true || !decoded.role) {
-      return null
-    }
-
-    const rawRole = String(decoded.role)
-    const validRole: AdminRole | null =
-      rawRole in ADMIN_ROLES_META
-        ? (rawRole as AdminRole)
-        : (rawRole.toUpperCase().replace(/\s+/g, "_") as AdminRole) in ADMIN_ROLES_META
-        ? (rawRole.toUpperCase().replace(/\s+/g, "_") as AdminRole)
-        : null
-
-    if (!validRole) {
-      return null
-    }
-
-    return {
-      id: decoded.userId || decoded.id || "adm-jwt",
-      name: decoded.name || "Command Staff",
-      email: decoded.email || "admin@navigo.app",
-      role: validRole,
-    }
+    const t = jwt.verify(token, getJwtSecret()) as Record<string, unknown>
+    if (t.isAdmin !== true || !(String(t.role) in ADMIN_ROLES_META)) return null
+    return { id: String(t.userId), name: String(t.name || t.email), email: String(t.email), role: t.role as AdminRole }
   } catch {
-    // Malformed, invalid, or expired JWT
     return null
   }
 }
 
-/**
- * Signs a genuine, cryptographically verifiable Admin JWT.
- */
-export function signAdminToken(admin: { id: string; email: string; role: AdminRole; name?: string }): string {
-  const secret = process.env.JWT_SECRET || "navigo_jwt_secret_token_2026"
-  return jwt.sign(
-    {
-      userId: admin.id,
-      email: admin.email,
-      role: admin.role,
-      name: admin.name || "Command Staff",
-      isAdmin: true,
-    },
-    secret,
-    { expiresIn: "7d" }
-  )
-}
+type Handler<C> = (req: Request, admin: AdminIdentity, ctx: C) => Promise<Response>
 
-export interface AdminAuditLog {
-  id: string
-  adminId: string
-  adminName: string
-  role: AdminRole
-  action: string
-  target: string
-  timestamp: string
-  details?: Record<string, any>
-  ipAddress?: string
-}
-
-export const ADMIN_ROLES_META: Record<
-  AdminRole,
-  { label: string; badge: string; color: string; description: string }
-> = {
-  SUPER_ADMIN: {
-    label: "Super Administrator",
-    badge: "FULL ACCESS",
-    color: "#E8C766", // Gold
-    description: "Unrestricted operational, financial, and system administrative authority",
-  },
-  FLIGHT_OPERATIONS: {
-    label: "Flight Operations",
-    badge: "FLIGHT OPS",
-    color: "#38BDF8", // Cyan
-    description: "Manage routes, flight instances, aircraft schedules, gates, and seat inventory",
-  },
-  BOOKING_AGENT: {
-    label: "Booking & Passenger Agent",
-    badge: "RESERVATIONS",
-    color: "#34D399", // Emerald
-    description: "Customer bookings, passenger manifests, check-in operations, and boarding passes",
-  },
-  FINANCE: {
-    label: "Finance & Revenue",
-    badge: "FINANCE",
-    color: "#F59E0B", // Amber
-    description: "Financial reconciliations, refunds, revenue analytics, and add-on sales",
-  },
-  GATE_STAFF: {
-    label: "Gate Security & Boarding Staff",
-    badge: "E-GATE",
-    color: "#A78BFA", // Violet
-    description: "DigiYatra QR verification, biometric gate clearance, and passenger boarding",
-  },
-}
-
-export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
-  SUPER_ADMIN: [
-    "overview",
-    "flights",
-    "instances",
-    "seats",
-    "bookings",
-    "passengers",
-    "checkin",
-    "smart-checkin",
-    "gates",
-    "revenue",
-    "addons",
-    "pricing",
-    "analytics",
-    "alerts",
-    "settings",
-    "audit-logs",
-  ],
-  FLIGHT_OPERATIONS: [
-    "overview",
-    "flights",
-    "instances",
-    "seats",
-    "gates",
-    "analytics",
-    "alerts",
-  ],
-  BOOKING_AGENT: [
-    "overview",
-    "bookings",
-    "passengers",
-    "checkin",
-    "smart-checkin",
-    "gates",
-    "alerts",
-  ],
-  FINANCE: [
-    "overview",
-    "revenue",
-    "addons",
-    "bookings",
-    "analytics",
-  ],
-  GATE_STAFF: [
-    "overview",
-    "gates",
-    "checkin",
-    "smart-checkin",
-    "alerts",
-  ],
-}
-
-export function hasAdminPermission(role: AdminRole, module: string): boolean {
-  if (role === "SUPER_ADMIN") return true
-  const allowed = ROLE_PERMISSIONS[role] || []
-  return allowed.includes(module)
-}
-
-// In-memory audit trail
-const AUDIT_LOGS_STORE: AdminAuditLog[] = [
-  {
-    id: "aud-001",
-    adminId: "adm-dhruv",
-    adminName: "Dhruv Sharma",
-    role: "SUPER_ADMIN",
-    action: "SYSTEM_INITIALIZATION",
-    target: "Command Center Operations",
-    timestamp: new Date(Date.now() - 3600000).toISOString(),
-    details: { status: "Online", nodes: 4 },
-  },
-  {
-    id: "aud-002",
-    adminId: "adm-ops1",
-    adminName: "Flight Controller A",
-    role: "FLIGHT_OPERATIONS",
-    action: "STATUS_UPDATE",
-    target: "Flight AI 102 (DEL → BLR)",
-    timestamp: new Date(Date.now() - 1800000).toISOString(),
-    details: { from: "SCHEDULED", to: "BOARDING", gate: "G4" },
-  },
-  {
-    id: "aud-003",
-    adminId: "adm-gate",
-    adminName: "Gate Agent Delhi T3",
-    role: "GATE_STAFF",
-    action: "GATE_BOARDING_SCAN",
-    target: "PNR MB5BRS / Seat 41C",
-    timestamp: new Date(Date.now() - 900000).toISOString(),
-    details: { result: "ALLOWED", biometricMatch: "99.8%" },
-  },
-]
-
-export function recordAdminAuditLog(
-  admin: { id: string; name: string; role: AdminRole },
-  action: string,
-  target: string,
-  details?: Record<string, any>
-): AdminAuditLog {
-  const log: AdminAuditLog = {
-    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    adminId: admin.id,
-    adminName: admin.name,
-    role: admin.role,
-    action,
-    target,
-    timestamp: new Date().toISOString(),
-    details,
+/** Wraps a route so it needs a valid admin token with access to one of these modules. */
+export function adminRoute<C = unknown>(modules: AdminModule | AdminModule[], handler: Handler<C>) {
+  return async (req: Request, ctx: C) => {
+    const admin = getAdminFromRequest(req)
+    if (!admin) return NextResponse.json({ error: "Please sign in to the admin console." }, { status: 401 })
+    if (![modules].flat().some((m) => hasAdminPermission(admin.role, m))) {
+      return NextResponse.json({ error: `Your role (${ADMIN_ROLES_META[admin.role].label}) doesn't have access to this.` }, { status: 403 })
+    }
+    try {
+      return await handler(req, admin, ctx)
+    } catch (err) {
+      if (err instanceof AdminError) return NextResponse.json({ error: err.message }, { status: err.status })
+      console.error(`[admin] ${req.method} ${new URL(req.url).pathname}`, err)
+      return NextResponse.json({ error: "Something went wrong. Please try again." }, { status: 500 })
+    }
   }
-  AUDIT_LOGS_STORE.unshift(log)
-  if (AUDIT_LOGS_STORE.length > 500) AUDIT_LOGS_STORE.pop()
-  return log
 }
 
-export function getAdminAuditLogs(limit = 100): AdminAuditLog[] {
-  return AUDIT_LOGS_STORE.slice(0, limit)
+export class AdminError extends Error {
+  constructor(message: string, public status = 400) { super(message) }
+}
+
+export async function audit(admin: AdminIdentity, action: string, target: string, details?: unknown) {
+  await query("insert into admin_audit_logs (admin_id, admin_name, role, action, target, details) values ($1,$2,$3,$4,$5,$6)", [
+    admin.id, admin.name, admin.role, action, target, details ? JSON.stringify(details) : null,
+  ])
 }

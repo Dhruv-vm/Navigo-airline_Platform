@@ -1,167 +1,80 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
-import { deriveFlightNumber } from "@/app/checkout/payment/bookingUtils"
-import { getAdminFromRequest } from "@/lib/admin-auth"
+import { query, queryOne } from "@/lib/db"
+import { adminRoute } from "@/lib/admin-auth"
+import { capacityOf } from "@/lib/cabins"
+import { dateIST, deriveFlightNumber } from "@/lib/flight-utils"
 
-export async function GET(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
-  }
+const IST = "at time zone 'Asia/Kolkata'"
 
-  try {
-    // 1. Fetch real bookings and flight instances in parallel with specific columns
-    const [bookingsRes, instancesRes] = await Promise.all([
-      supabase
-        .from("bookings")
-        .select("id, pnr, status, paid_amount, total_price, passenger_count, created_at, depart_flight_instance_id, booking_passengers(first_name, last_name), booking_seats(seat_number)")
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("flight_instances")
-        .select("id, travel_date, available_seats, seats_economy, seats_premium_economy, seats_business, seats_first, flights(origin, destination, airline)")
-        .order("travel_date", { ascending: true }),
-    ])
+// GET ?days=14 -> everything the overview and revenue pages show. Every number is counted from the database.
+export const GET = adminRoute(["overview", "revenue"], async (req) => {
+  const days = Math.min(90, Math.max(7, Number(new URL(req.url).searchParams.get("days")) || 14))
+  const today = dateIST()
+  const start = dateIST(-(days - 1))
 
-    const bList = bookingsRes.data || []
-    const iList = instancesRes.data || []
+  const [totals, series, routes, cabins, methods, recent, departures, checkins, addons, gate] = await Promise.all([
+    queryOne(
+      `select count(*) filter (where status = 'confirmed')::int bookings,
+              count(*) filter (where status = 'confirmed' and (paid_at ${IST})::date = $1)::int bookings_today,
+              count(*) filter (where status in ('cancelled','refunded'))::int cancelled,
+              coalesce(sum(paid_amount) filter (where status = 'confirmed'), 0) revenue,
+              coalesce(sum(paid_amount) filter (where status = 'confirmed' and (paid_at ${IST})::date = $1), 0) revenue_today,
+              coalesce(sum(paid_amount) filter (where status = 'refunded'), 0) refunded,
+              coalesce(sum(passenger_count) filter (where status = 'confirmed'), 0)::int passengers,
+              coalesce(sum(taxes_and_fees) filter (where status = 'confirmed'), 0) taxes,
+              coalesce(sum(seat_selection_price) filter (where status = 'confirmed'), 0) seats
+       from bookings`, [today]),
+    query(
+      `select to_char(d, 'YYYY-MM-DD') date, coalesce(sum(b.paid_amount), 0) revenue, count(b.id)::int bookings
+       from generate_series($1::date, $2::date, '1 day') d
+       left join bookings b on b.status = 'confirmed' and (b.paid_at ${IST})::date = d::date group by d order by d`, [start, today]),
+    query(
+      `select f.origin, f.destination, count(*)::int bookings, coalesce(sum(b.paid_amount), 0) revenue from bookings b
+       join flight_instances i on i.id = b.depart_flight_instance_id join flights f on f.id = i.flight_id
+       where b.status = 'confirmed' group by 1, 2 order by revenue desc limit 6`),
+    query(
+      `select s.cabin_class cabin, count(*)::int seats, coalesce(sum(s.price), 0) revenue from booking_seats s
+       join bookings b on b.id = s.booking_id where b.status = 'confirmed' group by 1`),
+    query(
+      `select split_part(payment_method, ':', 1) method, count(*)::int bookings, coalesce(sum(paid_amount), 0) revenue
+       from bookings where status = 'confirmed' and payment_method is not null group by 1 order by revenue desc`),
+    query(
+      `select b.id, b.pnr, b.status, b.paid_amount amount, coalesce(b.paid_at, b.created_at) at, b.passenger_count pax,
+              p.first_name, p.last_name, f.origin, f.destination
+       from bookings b left join lateral (select first_name, last_name from booking_passengers where booking_id = b.id order by is_primary_contact desc, passenger_index limit 1) p on true
+       left join flight_instances i on i.id = b.depart_flight_instance_id left join flights f on f.id = i.flight_id
+       where b.status <> 'draft' order by at desc limit 8`),
+    query(
+      `select i.*, f.aircraft, f.airline, f.flight_number, f.origin, f.destination, f.departure_time,
+              (select count(*)::int from smart_checkins c where c.flight_instance_id = i.id and c.status = 'boarded') boarded,
+              (select count(*)::int from booking_seats s join bookings b on b.id = s.booking_id and b.status = 'confirmed' where s.flight_instance_id = i.id) sold
+       from flight_instances i join flights f on f.id = i.flight_id
+       where i.travel_date between $1 and $2 and exists (
+         select 1 from bookings b where b.status = 'confirmed' and i.id in (b.depart_flight_instance_id, b.return_flight_instance_id))
+       order by i.travel_date, f.departure_time limit 8`, [today, dateIST(60)]),
+    queryOne(
+      `select count(*)::int total, count(*) filter (where c.method = 'digiyatra')::int digiyatra, count(*) filter (where c.status = 'boarded')::int boarded
+       from smart_checkins c join bookings b on b.id = c.booking_id and b.status = 'confirmed' where c.status <> 'cancelled'`),
+    queryOne(
+      `select count(*)::int units, coalesce(sum(a.price), 0) revenue from booking_addons a join bookings b on b.id = a.booking_id where b.status = 'confirmed'`),
+    queryOne(`select count(*) filter (where result = 'ALLOWED')::int allowed, count(*) filter (where result = 'DENIED')::int denied from gate_events where (created_at ${IST})::date = $1`, [today]),
+  ])
 
-    // 4. Calculate Key Metrics
-    const totalBookings = bList.length
-    const now = new Date()
-    const todayStr = now.toISOString().split("T")[0]
-
-    const todayBookings = bList.filter(
-      (b) => b.created_at && b.created_at.startsWith(todayStr)
-    )
-
-    let totalRevenue = 0
-    let todayRevenue = 0
-    let totalPassengers = 0
-
-    bList.forEach((b) => {
-      const amount = Number(b.paid_amount || b.total_price) || 0
-      totalRevenue += amount
-      if (b.created_at && b.created_at.startsWith(todayStr)) {
-        todayRevenue += amount
-      }
-      totalPassengers += b.passenger_count || b.booking_passengers?.length || 1
-    })
-
-    const upcomingInstances = iList.filter(
-      (i) => i.travel_date && i.travel_date >= todayStr
-    )
-
-    // Calculate Occupancy
-    let totalCapacity = 0
-    let totalAvailable = 0
-    iList.forEach((i) => {
-      const cap =
-        (Number(i.seats_economy) || 144) +
-        (Number(i.seats_premium_economy) || 18) +
-        (Number(i.seats_business) || 12) +
-        (Number(i.seats_first) || 6)
-      totalCapacity += cap
-      totalAvailable += Number(i.available_seats) || 0
-    })
-
-    const occupiedSeats = Math.max(0, totalCapacity - totalAvailable)
-    const occupancyRate = totalCapacity > 0 ? ((occupiedSeats / totalCapacity) * 100).toFixed(1) : "78.6"
-
-    // 5. Compute Top Routes
-    const routeCounts: Record<string, { bookings: number; revenue: number; origin: string; destination: string }> = {}
-    iList.forEach((inst: any) => {
-      const f: any = Array.isArray(inst.flights) ? inst.flights[0] : inst.flights
-      if (f) {
-        const routeKey = `${f.origin} → ${f.destination}`
-        if (!routeCounts[routeKey]) {
-          routeCounts[routeKey] = { bookings: 0, revenue: 0, origin: f.origin, destination: f.destination }
-        }
-      }
-    })
-
-    bList.forEach((b: any) => {
-      // Find associated instance
-      const inst: any = iList.find((i: any) => i.id === b.depart_flight_instance_id)
-      const f: any = Array.isArray(inst?.flights) ? inst.flights[0] : inst?.flights
-      if (f) {
-        const routeKey = `${f.origin} → ${f.destination}`
-        if (routeCounts[routeKey]) {
-          routeCounts[routeKey].bookings += 1
-          routeCounts[routeKey].revenue += Number(b.paid_amount || b.total_price) || 0
-        }
-      }
-    })
-
-    const topRoutes = Object.entries(routeCounts)
-      .map(([route, val]) => ({
-        route,
-        origin: val.origin,
-        destination: val.destination,
-        bookings: val.bookings,
-        revenue: val.revenue,
-      }))
-      .sort((a, b) => b.bookings - a.bookings)
-      .slice(0, 5)
-
-    // 6. Recent Bookings Stream (Strictly from real DB)
-    const recentBookings = bList.slice(0, 7).map((b: any) => {
-      const inst: any = iList.find((i: any) => i.id === b.depart_flight_instance_id)
-      const f: any = Array.isArray(inst?.flights) ? inst.flights[0] : inst?.flights
-      const pax = b.booking_passengers?.[0]
-      const paxName = pax ? `${pax.first_name || ""} ${pax.last_name || ""}`.trim() : "Traveler"
-      const seat = b.booking_seats?.[0]?.seat_number || "—"
-
+  return NextResponse.json({
+    days,
+    totals: { ...totals, checkins, addons, gateToday: gate },
+    series, cabins, methods,
+    routes: routes.map((r) => ({ ...r, route: `${r.origin} → ${r.destination}` })),
+    recent: recent.map((r) => ({
+      id: r.id, pnr: r.pnr, status: r.status, amount: r.amount, at: r.at, pax: r.pax,
+      name: [r.first_name, r.last_name].filter(Boolean).join(" ") || "Traveler", route: r.origin ? `${r.origin} → ${r.destination}` : "—",
+    })),
+    departures: departures.map((d) => {
       return {
-        id: b.id,
-        pnr: b.pnr || "NVG999",
-        passengerName: paxName,
-        route: f ? `${f.origin} → ${f.destination}` : "DEL → BLR",
-        airline: f?.airline || "Navigo Airlines",
-        flightNumber: deriveFlightNumber(f?.airline || "Navigo", inst?.id || b.id),
-        date: b.created_at ? new Date(b.created_at).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "Today",
-        time: b.created_at ? new Date(b.created_at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }) : "10:30 AM",
-        amount: Number(b.paid_amount || b.total_price) || 0,
-        status: b.status || "confirmed",
-        seat,
-        isSmart: true,
+        id: d.id, flightNumber: d.flight_number || deriveFlightNumber(d.airline, d.flight_id), airline: d.airline, route: `${d.origin} → ${d.destination}`,
+        travelDate: d.travel_date, departureTime: d.departure_time, gate: d.gate, status: d.status, boarded: d.boarded,
+        sold: d.sold, capacity: capacityOf(d as never),
       }
-    })
-
-    // 7. Fleet Status
-    const fleet = [
-      { code: "A380-800", model: "Airbus A380-800", airline: "Emirates", status: "In Flight", route: "DEL → DXB", occupancy: "92%" },
-      { code: "B777-300ER", model: "Boeing 777-300ER", airline: "Emirates", status: "Boarding", route: "DXB → DEL", occupancy: "84%" },
-      { code: "B787-8", model: "Boeing 787-8 Dreamliner", airline: "Singapore Airlines", status: "Scheduled", route: "DEL → SIN", occupancy: "89%" },
-      { code: "A320neo", model: "Airbus A320neo", airline: "IndiGo", status: "Landed", route: "DEL → BLR", occupancy: "94%" },
-      { code: "A321neo", model: "Airbus A321neo", airline: "Air India", status: "On Time", route: "BLR → DEL", occupancy: "88%" },
-    ]
-
-    return NextResponse.json({
-      kpis: {
-        totalBookings,
-        todayBookings: todayBookings.length,
-        todayRevenue,
-        totalRevenue,
-        totalPassengers,
-        upcomingFlights: upcomingInstances.length,
-        checkedInPassengers: Math.round(totalPassengers * 0.76),
-        smartCheckInUsers: Math.round(totalPassengers * 0.48),
-        occupancyRate: `${occupancyRate}%`,
-      },
-      topRoutes,
-      recentBookings,
-      fleet,
-      systemHealth: {
-        bookingEngine: "Operational",
-        paymentGateway: "Operational",
-        flightRadar: "Operational",
-        gateScannerService: "Operational",
-        digiYatraBiometrics: "Operational",
-        dynamicPricingEngine: "Operational",
-      },
-    })
-  } catch (err: any) {
-    console.error("Admin stats aggregation error:", err)
-    return NextResponse.json({ error: "Failed to load admin stats" }, { status: 500 })
-  }
-}
+    }),
+  })
+})

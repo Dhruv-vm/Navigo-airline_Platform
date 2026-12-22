@@ -1,20 +1,23 @@
 import type { Metadata, Viewport } from "next"
 import "./globals.css"
 import NaviBotWrapper from "@/components/NaviBotWrapper"
+import { THEME_SCRIPT } from "@/lib/theme-script"
+import { SITE_URL } from "@/lib/site"
 
 export const viewport: Viewport = {
-  themeColor: "#020617",
+  themeColor: "#f2f6fb",
   width: "device-width",
   initialScale: 1,
 }
 
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
   title: {
-    default: "Navigo — Smart Flight Booking & DigiYatra Biometric Portal",
+    default: "Navigo: flights, seats and face check-in",
     template: "%s | Navigo",
   },
   description:
-    "Experience next-generation aviation with Navigo. Dynamic flight pricing, interactive 3D seat pods, DigiYatra biometric facial check-in, and instant cryptographic boarding passes.",
+    "Compare all-in fares, choose your exact seat and board with your face. Navigo is your travel partner from search to gate.",
   keywords: [
     "Navigo",
     "flights",
@@ -27,16 +30,12 @@ export const metadata: Metadata = {
   ],
   authors: [{ name: "Navigo Aviation Systems" }],
   openGraph: {
-    title: "Navigo — Smart Flight Booking & Biometric Boarding",
+    title: "Navigo: flights, seats and face check-in",
     description:
-      "Book flights with real-time dynamic pricing, select premium seat pods, and fast-track airport security with DigiYatra biometric check-in.",
+      "Compare all-in fares, choose your exact seat and board with your face.",
     type: "website",
     locale: "en_IN",
     siteName: "Navigo",
-  },
-  icons: {
-    icon: "/logo.png",
-    apple: "/logo.png",
   },
 }
 
@@ -46,8 +45,11 @@ export default function RootLayout({
   children: React.ReactNode
 }) {
   return (
-    <html lang="en">
-      <body className="min-h-screen bg-[#020617] text-white overflow-x-hidden overflow-y-auto">
+    <html lang="en" data-theme="light" data-scroll-behavior="smooth" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+      </head>
+      <body suppressHydrationWarning>
         {children}
         <NaviBotWrapper />
       </body>

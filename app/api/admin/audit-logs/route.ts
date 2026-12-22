@@ -1,41 +1,17 @@
 import { NextResponse } from "next/server"
-import { getAdminAuditLogs, recordAdminAuditLog, getAdminFromRequest } from "@/lib/admin-auth"
+import { query } from "@/lib/db"
+import { adminRoute } from "@/lib/admin-auth"
 
-export async function GET(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
-  }
-
-  try {
-    const logs = getAdminAuditLogs(100)
-    return NextResponse.json({ logs })
-  } catch (err: any) {
-    console.error("ADMIN AUDIT LOGS FETCH ERROR:", err)
-    return NextResponse.json({ error: "Failed to fetch audit trail" }, { status: 500 })
-  }
-}
-
-export async function POST(req: Request) {
-  const currentAdmin = getAdminFromRequest(req)
-  if (!currentAdmin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
-  }
-
-  try {
-    const body = await req.json()
-    const { admin, action, target, details } = body
-
-    const log = recordAdminAuditLog(
-      admin || currentAdmin,
-      action || "MANUAL_OVERRIDE",
-      target || "System",
-      details
-    )
-
-    return NextResponse.json({ success: true, log })
-  } catch (err: any) {
-    console.error("ADMIN AUDIT LOGS POST ERROR:", err)
-    return NextResponse.json({ error: "Failed to record audit log" }, { status: 500 })
-  }
-}
+export const GET = adminRoute("audit-logs", async (req) => {
+  const p = new URL(req.url).searchParams
+  const size = 40
+  const page = Math.max(1, Number(p.get("page")) || 1)
+  const q = (p.get("q") || "").trim().slice(0, 60)
+  const args = [q ? `%${q.replace(/[%_\\]/g, "\\$&")}%` : null]
+  const where = "$1::text is null or action ilike $1 or target ilike $1 or admin_name ilike $1"
+  const [logs, [{ n }]] = await Promise.all([
+    query(`select id, admin_name "adminName", role, action, target, details, created_at at from admin_audit_logs where ${where} order by created_at desc limit ${size} offset ${(page - 1) * size}`, args),
+    query<{ n: number }>(`select count(*)::int n from admin_audit_logs where ${where}`, args),
+  ])
+  return NextResponse.json({ logs, total: n, page, pages: Math.max(1, Math.ceil(n / size)) })
+})

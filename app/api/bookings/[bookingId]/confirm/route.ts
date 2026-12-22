@@ -1,30 +1,21 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
+import { db, query, tx } from "@/lib/db"
+import { buildSeats, type InstanceSeats } from "@/lib/cabins"
+import type { PoolClient } from "pg"
 import { getUserFromRequest } from "@/lib/auth"
+import { sendBookingConfirmed } from "@/lib/mail"
+import { schemaReady } from "@/lib/migrate"
+import { getPoints, maxRedeemable, POINTS_PER_RUPEE, settlePoints } from "@/lib/points"
+
+type PricedAddon = { id: string; title: string; variant: string | null; price: number }
 
 // POST /api/bookings/[bookingId]/confirm
-//
-// ✅ CHANGED: the PNR is now generated HERE, not on the client. Previously
-// the payment page generated a PNR locally and sent it to this route to
-// store — meaning what the traveler saw on screen (and in their PDF) was
-// only ever a guess about what actually landed in Supabase, not a
-// guaranteed reflection of it. Now this route is the single source of
-// truth: it generates the PNR, writes it, and returns it — the client
-// only ever displays what this response contains, and the idempotent
-// "already confirmed" branch below returns the PNR that's actually in the
-// row rather than risking a second, different value.
-//
-// ⚠️ Requires migration_confirm_booking.sql to have been run once.
-// If your `status` column doesn't accept "confirmed", change
-// CONFIRMED_STATUS below to match your schema.
+// The only place a PNR is created. Confirming also guarantees every traveller has a seat on
+// every leg: anyone who skipped seat selection, or whose hold lapsed, gets a free standard seat.
 
 const CONFIRMED_STATUS = "confirmed"
 
-// No ambiguous glyphs (no 0/O, 1/I) — reads clean on a boarding pass.
-// Duplicated from bookingUtils.ts on purpose: that file lives under
-// app/checkout/payment/ and this route lives under a different branch of
-// the app router, so it's a tiny (6-line) copy rather than a cross-tree
-// import.
+// No ambiguous glyphs (no 0/O, 1/I), so it reads clean on a boarding pass.
 function generatePnr(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
   let out = ""
@@ -40,6 +31,38 @@ type ConfirmPayload = {
   razorpayPaymentId?: string
   razorpayOrderId?: string
   razorpaySignature?: string
+  addons?: { id: string; title: string; variant?: string; price: number }[]
+}
+
+class ConfirmError extends Error {
+  constructor(message: string, public status: number) { super(message) }
+}
+
+async function assignMissingSeats(c: PoolClient, bookingId: string, instanceIds: string[]) {
+  const pax = (await c.query("select id, passenger_type from booking_passengers where booking_id = $1 order by passenger_index", [bookingId])).rows
+  for (const instanceId of [...instanceIds].sort()) {
+    const inst = (
+      await c.query("select i.*, f.aircraft from flight_instances i join flights f on f.id = i.flight_id where i.id = $1 for update of i", [instanceId])
+    ).rows[0] as InstanceSeats & { aircraft: string; status: string }
+    if (!inst || inst.status === "CANCELLED") throw new ConfirmError("This flight has been cancelled. Please choose another flight.", 409)
+    const seated = new Set((await c.query("select passenger_id from booking_seats where booking_id = $1 and flight_instance_id = $2", [bookingId, instanceId])).rows.map((r) => r.passenger_id))
+    const missing = pax.filter((p) => !seated.has(p.id) && p.passenger_type !== "infant")
+    if (!missing.length) continue
+    const unavailable = new Set(
+      (
+        await c.query("select seat_number from seats_taken where flight_instance_id = $1 union select seat_number from booking_seats where booking_id = $2 and flight_instance_id = $1", [instanceId, bookingId])
+      ).rows.map((r) => r.seat_number)
+    )
+    const free = buildSeats(inst.aircraft, inst).filter((s) => s.cabinClass === "economy" && !unavailable.has(s.seatNumber))
+    if (free.length < missing.length) throw new ConfirmError("This flight just sold out. You have not been charged.", 409)
+    for (const [i, p] of missing.entries()) {
+      await c.query("delete from booking_seats where flight_instance_id = $1 and seat_number = $2", [instanceId, free[i].seatNumber])
+      await c.query(
+        "insert into booking_seats (booking_id, passenger_id, flight_instance_id, seat_number, cabin_class, price) values ($1,$2,$3,$4,$5,0)",
+        [bookingId, p.id, instanceId, free[i].seatNumber, free[i].cabinClass]
+      )
+    }
+  }
 }
 
 export async function POST(
@@ -49,6 +72,7 @@ export async function POST(
   try {
     const { bookingId } = await params
     const body = (await req.json()) as ConfirmPayload
+    await schemaReady()
 
     if (!bookingId) {
       return NextResponse.json({ error: "Missing booking id" }, { status: 400 })
@@ -59,9 +83,9 @@ export async function POST(
 
     const user = getUserFromRequest(req)
 
-    const { data: booking, error: fetchError } = await supabase
+    const { data: booking, error: fetchError } = await db
       .from("bookings")
-      .select("id, status, pnr, user_id, total_price")
+      .select("id, status, pnr, user_id, total_price, base_fare, taxes_and_fees, seat_selection_price, depart_flight_instance_id, return_flight_instance_id")
       .eq("id", bookingId)
       .single()
 
@@ -74,8 +98,30 @@ export async function POST(
       return NextResponse.json({ error: "Unauthorized access to this booking" }, { status: 403 })
     }
 
+    // Everything the traveller pays for is priced here, never taken from the browser:
+    // extras come from the add-on catalogue (unit price x travellers), points from the account balance.
+    const paxCount = Math.max(1, Number((await query<{ n: number }>("select count(*)::int n from booking_passengers where booking_id = $1", [bookingId]))[0]?.n ?? 1))
+    const wanted = (Array.isArray(body.addons) ? body.addons : []).slice(0, 40)
+    const catalogue = wanted.length
+      ? new Map((await query<{ id: string; name: string; price: number }>("select id, name, price from addons where active and id = any($1::text[])", [wanted.map((a) => String(a.id))])).map((a) => [a.id, a]))
+      : new Map<string, { id: string; name: string; price: number }>()
+    const addons: PricedAddon[] = []
+    for (const a of wanted) {
+      const item = catalogue.get(String(a.id))
+      if (!item) continue
+      const unit = Number(item.price)
+      const qty = Math.min(paxCount, Math.max(1, Math.round((Number(a.price) || unit) / (unit || 1))))
+      addons.push({ id: item.id, title: item.name, variant: qty === 1 ? "1 traveller" : `${qty} travellers`, price: unit * qty })
+    }
+    const extras = addons.reduce((n, a) => n + a.price, 0)
+    const owed = Number(booking.base_fare || 0) + Number(booking.taxes_and_fees || 0) + Number(booking.seat_selection_price || 0) + extras
+    const requestedPoints = user ? Math.max(0, Math.floor(Number(body.redeemedPoints || 0))) : 0
+    const usablePoints = requestedPoints && user ? Math.min(requestedPoints, await getPoints(user.userId), maxRedeemable(owed)) : 0
+    const pointsDiscount = Math.floor(usablePoints / POINTS_PER_RUPEE)
+    const due = Math.max(0, owed - pointsDiscount)
+
     // ── Payment Gateway Mode: Sandbox vs Live ──
-    const isLiveConfigured = Boolean(process.env.RAZORPAY_KEY_SECRET || process.env.STRIPE_SECRET_KEY)
+    const isLiveConfigured = Boolean(process.env.RAZORPAY_KEY_SECRET)
     const isLiveModeRequested = process.env.PAYMENT_GATEWAY_MODE === "live" || body.gatewayMode === "live"
     let gatewayMode: "sandbox" | "live" = "sandbox"
 
@@ -102,12 +148,9 @@ export async function POST(
         }
       }
 
-      const trustedTotalPrice = Number(booking.total_price || 0)
-      const redeemedPoints = Math.max(0, Math.floor(Number(body.redeemedPoints || 0)))
-      const pointsDiscount = Math.floor(redeemedPoints / 2)
-      if (trustedTotalPrice > 0) {
-        const expectedMin = Math.max(1, trustedTotalPrice - pointsDiscount)
-        if (body.amountPaid < expectedMin - 1 || body.amountPaid > trustedTotalPrice + 1) {
+      if (owed > 0) {
+        const expectedMin = Math.max(1, due)
+        if (body.amountPaid < expectedMin - 1 || body.amountPaid > owed + 1) {
           return NextResponse.json(
             { error: `Live payment amount mismatch: expected ₹${expectedMin}, received ₹${body.amountPaid}` },
             { status: 400 }
@@ -116,13 +159,16 @@ export async function POST(
       }
       gatewayMode = "live"
     } else {
-      // Fake/Sandbox payment mode — allows seamless checkout testing without payment gateway hurdles
+      // Sandbox payment: no gateway, but the amount must still cover the fare and seats priced on the server.
+      // Extras the traveller says they're buying must be paid for too.
+      if (owed > 0 && Number(body.amountPaid || 0) < due - 1) {
+        return NextResponse.json({ error: `The amount doesn't cover the fare (₹${due.toLocaleString("en-IN")}). Refresh the page and try again.` }, { status: 400 })
+      }
       gatewayMode = "sandbox"
     }
 
-    const finalPaidAmount = typeof body.amountPaid === "number" && body.amountPaid > 0
-      ? body.amountPaid
-      : Number(booking.total_price || 0)
+    // Record what was actually due, never more than the bill.
+    const finalPaidAmount = Math.min(owed || Number(booking.total_price || 0), body.amountPaid > 0 ? body.amountPaid : due)
 
     // Idempotent — a retried request (e.g. after a network blip on the
     // client) always gets back the PNR that's genuinely in the row,
@@ -146,44 +192,46 @@ export async function POST(
       )
     }
 
-    // Generate + write, retrying only on an actual PNR collision
     let finalPnr = ""
-    let lastError: { code?: string; message: string } | null = null
-
-    for (let attempt = 0; attempt < 5; attempt++) {
+    let points = { redeemed: 0, earned: 0, balance: 0 }
+    for (let attempt = 0; ; attempt++) {
       finalPnr = generatePnr()
-      const { error } = await supabase
-        .from("bookings")
-        .update({
-          status: CONFIRMED_STATUS,
-          hold_expires_at: null,
-          pnr: finalPnr,
-          payment_method: `${body.paymentMethod || "card"}:${gatewayMode}`,
-          paid_amount: finalPaidAmount,
-          paid_at: new Date().toISOString(),
+      try {
+        await tx(async (c) => {
+          const locked = (await c.query("select status from bookings where id = $1 for update", [bookingId])).rows[0]
+          if (locked?.status !== "draft") throw new ConfirmError("This booking was already processed. Check My Trips.", 409)
+          await assignMissingSeats(c, bookingId, [booking.depart_flight_instance_id, booking.return_flight_instance_id].filter(Boolean))
+          if (user) {
+            points = await settlePoints(c, user.userId, usablePoints, owed, finalPaidAmount)
+            await c.query("update bookings set points_redeemed = $2, points_earned = $3 where id = $1", [bookingId, points.redeemed, points.earned])
+          }
+          await c.query(
+            `update bookings set status = $2, hold_expires_at = null, pnr = $3, payment_method = $4, paid_amount = $5, paid_at = now(), updated_at = now() where id = $1`,
+            [bookingId, CONFIRMED_STATUS, finalPnr, `${body.paymentMethod === "upi" ? "upi" : "card"}:${gatewayMode}${points.redeemed > 0 ? `:pts${points.redeemed}` : ""}`, finalPaidAmount]
+          )
+          for (const a of addons) {
+            await c.query("insert into booking_addons (booking_id, addon_id, title, variant, price) values ($1,$2,$3,$4,$5)", [bookingId, a.id, a.title, a.variant, a.price])
+          }
         })
-        .eq("id", bookingId)
-        .eq("status", "draft") // guards against a race with a concurrent confirm
-
-      if (!error) {
-        lastError = null
         break
+      } catch (err) {
+        if (err instanceof ConfirmError) return NextResponse.json({ error: err.message }, { status: err.status })
+        const e = err as { code?: string; constraint?: string }
+        if (e.code === "23505" && e.constraint === "bookings_pnr_key" && attempt < 4) continue
+        throw err
       }
-      lastError = error
-      if (error.code !== "23505") break // only retry on a PNR collision
     }
 
-    if (lastError) {
-      console.error("CONFIRM BOOKING - UPDATE ERROR:", lastError)
-      return NextResponse.json({ error: "Failed to confirm booking" }, { status: 500 })
-    }
-
+    void sendBookingConfirmed(bookingId).catch(() => {})
     return NextResponse.json({
       bookingId,
       status: CONFIRMED_STATUS,
       pnr: finalPnr,
       gatewayMode,
       amountPaid: finalPaidAmount,
+      pointsRedeemed: points.redeemed,
+      pointsEarned: points.earned,
+      pointsBalance: points.balance,
     })
   } catch (err) {
     console.error("CONFIRM BOOKING - SERVER ERROR:", err)

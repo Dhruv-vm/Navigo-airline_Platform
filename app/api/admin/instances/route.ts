@@ -1,225 +1,79 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
-import { recordAdminAuditLog, getAdminFromRequest } from "@/lib/admin-auth"
-import { deriveFlightNumber } from "@/app/checkout/payment/bookingUtils"
+import { query, queryOne } from "@/lib/db"
+import { adminRoute, AdminError, audit } from "@/lib/admin-auth"
+import { ensureInstances, getAvailability, MAX_DAYS_AHEAD } from "@/lib/inventory"
+import { dateIST, deriveFlightNumber } from "@/lib/flight-utils"
+import { sendFlightAlert } from "@/lib/mail"
 
-export async function GET(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
+const FLIGHT_STATUSES = ["SCHEDULED", "CHECK_IN_OPEN", "BOARDING", "DELAYED", "DEPARTED", "LANDED", "CANCELLED"]
+const DATE = /^\d{4}-\d{2}-\d{2}$/
+
+// GET ?date=YYYY-MM-DD | ?id=... | ?flightId=... ; &booked=1 keeps only dates with seats sold
+export const GET = adminRoute(["instances", "seats", "gates"], async (req) => {
+  const p = new URL(req.url).searchParams
+  const date = p.get("date")
+  // The timetable runs daily, so a date in the booking window always shows its flights.
+  if (date && DATE.test(date) && date >= dateIST() && date <= dateIST(MAX_DAYS_AHEAD)) {
+    await ensureInstances((await query("select * from flights where active")) as never, date)
   }
-
-  try {
-    const { searchParams } = new URL(req.url)
-    const date = searchParams.get("date")
-    const flightId = searchParams.get("flightId")
-    const search = searchParams.get("q")
-
-    let query = supabase
-      .from("flight_instances")
-      .select(`
-        id,
-        flight_id,
-        travel_date,
-        available_seats,
-        seats_economy,
-        seats_premium_economy,
-        seats_business,
-        seats_first,
-        tax_amount,
-        fee_amount,
-        gate,
-        status,
-        flights(airline, origin, destination, departure_time, arrival_time, aircraft, base_price)
-      `)
-      .order("travel_date", { ascending: true })
-
-    if (date) query = query.eq("travel_date", date)
-    if (flightId) query = query.eq("flight_id", flightId)
-
-    const [instancesRes, seatCountsRes] = await Promise.all([
-      query,
-      supabase.from("booking_seats").select("flight_instance_id"),
-    ])
-
-    if (instancesRes.error) throw instancesRes.error
-
-    const instances = instancesRes.data
-    const seatCounts = seatCountsRes.data
-
-    const bookingSeatCountMap = new Map<string, number>()
-    for (const s of seatCounts || []) {
-      if (s.flight_instance_id) {
-        bookingSeatCountMap.set(s.flight_instance_id, (bookingSeatCountMap.get(s.flight_instance_id) || 0) + 1)
-      }
-    }
-
-    const todayStr = new Date().toISOString().split("T")[0]
-
-    let list = (instances || []).map((inst) => {
-      const f: any = Array.isArray(inst.flights) ? inst.flights[0] : inst.flights
-      const flightNumber = deriveFlightNumber(f?.airline || "Navigo", inst.id)
-      const totalSeats =
-        (Number(inst.seats_economy) || 144) +
-        (Number(inst.seats_premium_economy) || 18) +
-        (Number(inst.seats_business) || 12) +
-        (Number(inst.seats_first) || 6)
-      
-      const realBookedCount = bookingSeatCountMap.get(inst.id) || 0
-      const available = Math.max(0, totalSeats - realBookedCount)
-      const occupancyPct = totalSeats > 0 ? Math.round((realBookedCount / totalSeats) * 100) : 0
-
-      const isPast = inst.travel_date < todayStr
-      const isToday = inst.travel_date === todayStr
-      const isUpcoming = inst.travel_date > todayStr
-      const status = isPast && (!inst.status || inst.status === "SCHEDULED") ? "DEPARTED" : (inst.status || "SCHEDULED")
-
+  const rows = await query(
+    `select i.*, f.airline, f.flight_number, f.origin, f.destination, f.departure_time, f.arrival_time, f.aircraft, f.base_price,
+            (select count(*)::int from smart_checkins c where c.flight_instance_id = i.id and c.status in ('registered','boarded')) checked_in,
+            (select count(*)::int from smart_checkins c where c.flight_instance_id = i.id and c.status = 'boarded') boarded,
+            (select count(*)::int from seat_blocks s where s.flight_instance_id = i.id) blocked
+     from flight_instances i join flights f on f.id = i.flight_id
+     where ($1::date is null or i.travel_date = $1::date) and ($2::text is null or i.flight_id = $2) and ($3::text is null or i.id = $3)
+       and ($4::bool is not true or exists (select 1 from booking_seats bs where bs.flight_instance_id = i.id))
+       and ($1::date is not null or $3::text is not null or i.travel_date >= $5::date)
+     order by i.travel_date, f.departure_time limit 400`,
+    [date && DATE.test(date) ? date : null, p.get("flightId"), p.get("id"), p.get("booked") === "1", dateIST()]
+  )
+  const avail = await getAvailability(rows as never)
+  return NextResponse.json({
+    instances: rows.map((i) => {
+      const a = avail.get(i.id)!
       return {
-        id: inst.id,
-        flightId: inst.flight_id,
-        travelDate: inst.travel_date,
-        airline: f?.airline || "Navigo Airlines",
-        flightNumber,
-        origin: f?.origin || "DEL",
-        destination: f?.destination || "BLR",
-        departureTime: f?.departure_time || "06:00:00",
-        arrivalTime: f?.arrival_time || "08:30:00",
-        aircraft: f?.aircraft || "Airbus A320neo",
-        basePrice: f?.base_price || 4500,
-        gate: inst.gate || "G4",
-        status,
-        isPast,
-        isToday,
-        isUpcoming,
-        totalSeats,
-        availableSeats: available,
-        bookedSeats: realBookedCount,
-        occupancyPct,
-        seatsEconomy: inst.seats_economy,
-        seatsPremiumEconomy: inst.seats_premium_economy,
-        seatsBusiness: inst.seats_business,
-        seatsFirst: inst.seats_first,
-        taxAmount: inst.tax_amount,
-        feeAmount: inst.fee_amount,
+        id: i.id, flightId: i.flight_id, travelDate: i.travel_date, airline: i.airline,
+        flightNumber: i.flight_number || deriveFlightNumber(i.airline, i.flight_id),
+        origin: i.origin, destination: i.destination, departureTime: i.departure_time, arrivalTime: i.arrival_time,
+        aircraft: i.aircraft, basePrice: i.base_price, gate: i.gate, status: i.status, capacity: a.capacity, available: a.available,
+        sold: a.capacity - a.available - i.blocked, blocked: i.blocked, checkedIn: i.checked_in, boarded: i.boarded, byCabin: a.byCabin,
       }
-    })
+    }),
+  })
+})
 
-    if (search) {
-      const q = search.toLowerCase()
-      list = list.filter(
-        (i) =>
-          i.flightNumber.toLowerCase().includes(q) ||
-          i.airline.toLowerCase().includes(q) ||
-          i.origin.toLowerCase().includes(q) ||
-          i.destination.toLowerCase().includes(q) ||
-          i.travelDate.includes(q)
-      )
-    }
-
-    return NextResponse.json({ instances: list })
-  } catch (err: any) {
-    console.error("ADMIN INSTANCES GET ERROR:", err)
-    return NextResponse.json({ error: "Failed to load flight instances" }, { status: 500 })
+// Opens a flight for sale on a range of dates. Existing dates are left alone.
+export const POST = adminRoute("instances", async (req, admin) => {
+  const { flightId, startDate, endDate } = await req.json()
+  const flight = await queryOne("select * from flights where id = $1 and active", [flightId])
+  if (!flight) throw new AdminError("Choose an active flight.", 404)
+  const end = endDate || startDate
+  if (!DATE.test(startDate || "") || !DATE.test(end) || startDate < dateIST() || end < startDate || end > dateIST(MAX_DAYS_AHEAD)) {
+    throw new AdminError("Choose dates from today up to 11 months ahead, with the end on or after the start.")
   }
-}
-
-export async function POST(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
+  const count = async () => (await queryOne<{ n: number }>("select count(*)::int n from flight_instances where flight_id = $1 and travel_date between $2 and $3", [flightId, startDate, end]))!.n
+  const before = await count()
+  for (let t = Date.parse(startDate); t <= Date.parse(end); t += 86_400_000) {
+    await ensureInstances([flight as never], new Date(t).toISOString().slice(0, 10))
   }
+  const added = (await count()) - before
+  await audit(admin, "DATES_OPENED", `${flight.airline} ${flight.origin} → ${flight.destination}`, { startDate, endDate: end, added })
+  return NextResponse.json({ added, existing: before })
+})
 
-  try {
-    const body = await req.json()
-    const { flightId, startDate, endDate, seatsEconomy, seatsPremium, seatsBusiness, seatsFirst, gate } = body
-
-    if (!flightId || !startDate) {
-      return NextResponse.json({ error: "Flight ID and Start Date required" }, { status: 400 })
-    }
-
-    const { data: flight, error: fErr } = await supabase.from("flights").select("*").eq("id", flightId).single()
-    if (fErr || !flight) return NextResponse.json({ error: "Flight not found" }, { status: 404 })
-
-    const start = new Date(startDate)
-    const end = endDate ? new Date(endDate) : new Date(startDate)
-    const dates: string[] = []
-
-    for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-      dates.push(d.toISOString().split("T")[0])
-    }
-
-    const econ = Number(seatsEconomy) || 144
-    const prem = Number(seatsPremium) || 18
-    const biz = Number(seatsBusiness) || 12
-    const first = Number(seatsFirst) || 6
-    const total = econ + prem + biz + first
-
-    const rows = dates.map((travelDate) => ({
-      flight_id: flight.id,
-      travel_date: travelDate,
-      available_seats: total,
-      seats_economy: econ,
-      seats_premium_economy: prem,
-      seats_business: biz,
-      seats_first: first,
-      tax_amount: Math.round(flight.base_price * 0.12),
-      fee_amount: 450,
-      gate: gate || "G4",
-    }))
-
-    const { data, error } = await supabase.from("flight_instances").insert(rows).select()
-    if (error) throw error
-
-    recordAdminAuditLog(
-      admin,
-      "GENERATE_INSTANCES",
-      `${flight.airline} (${flight.origin} → ${flight.destination}) across ${dates.length} dates`,
-      { count: data?.length }
-    )
-
-    return NextResponse.json({ success: true, count: data?.length, instances: data })
-  } catch (err: any) {
-    console.error("ADMIN INSTANCES CREATE ERROR:", err)
-    return NextResponse.json({ error: "Failed to generate instances" }, { status: 500 })
-  }
-}
-
-export async function PATCH(req: Request) {
-  const admin = getAdminFromRequest(req)
-  if (!admin) {
-    return NextResponse.json({ error: "Unauthorized administrative access" }, { status: 401 })
-  }
-
-  try {
-    const body = await req.json()
-    const { id, status, gate, available_seats } = body
-
-    if (!id) return NextResponse.json({ error: "Instance ID required" }, { status: 400 })
-
-    const updates: Record<string, any> = {}
-    if (status) updates.status = status
-    if (gate) updates.gate = gate
-    if (available_seats !== undefined) updates.available_seats = Number(available_seats)
-
-    const { data, error } = await supabase
-      .from("flight_instances")
-      .update(updates)
-      .eq("id", id)
-      .select("*, flights(*)")
-      .single()
-
-    if (error) throw error
-
-    recordAdminAuditLog(
-      { id: "adm-ops", name: "Flight Operations Admin", role: "FLIGHT_OPERATIONS" },
-      "UPDATE_INSTANCE_STATUS",
-      `Instance ID ${id}`,
-      updates
-    )
-
-    return NextResponse.json({ success: true, instance: data })
-  } catch (err: any) {
-    console.error("ADMIN INSTANCES UPDATE ERROR:", err)
-    return NextResponse.json({ error: "Failed to update instance" }, { status: 500 })
-  }
-}
+export const PATCH = adminRoute(["instances", "gates"], async (req, admin) => {
+  const { id, status, gate } = await req.json()
+  if (status !== undefined && !FLIGHT_STATUSES.includes(status)) throw new AdminError("Unknown flight status.")
+  if (gate !== undefined && !/^[A-Z]{1,2}\d{1,3}$/.test(String(gate).toUpperCase())) throw new AdminError("Enter a gate like G4 or A12.")
+  const [row] = await query(
+    `update flight_instances i set status = coalesce($2, i.status), gate = coalesce($3, i.gate), updated_at = now() from flights f
+     where i.id = $1 and f.id = i.flight_id returning i.*, f.airline, f.origin, f.destination`, [id, status ?? null, gate ? String(gate).toUpperCase() : null]
+  )
+  if (!row) throw new AdminError("Flight date not found", 404)
+  await audit(admin, status ? "FLIGHT_STATUS" : "GATE_CHANGED", `${row.airline} ${row.origin} → ${row.destination} · ${row.travel_date}`, { status, gate })
+  // Travellers hear about delays, cancellations and gate changes by email.
+  if (status === "DELAYED" || status === "CANCELLED") void sendFlightAlert(id, status).catch(() => {})
+  else if (gate) void sendFlightAlert(id, "GATE_CHANGE", `Your new gate is ${String(gate).toUpperCase()}.`).catch(() => {})
+  return NextResponse.json({ status: row.status, gate: row.gate })
+})

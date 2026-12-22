@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
+import { db } from "@/lib/db"
 import { getUserFromRequest } from "@/lib/auth"
 
 export async function GET(
@@ -18,7 +18,7 @@ export async function GET(
 
   // ✅ Confirm this booking actually belongs to the requesting user BEFORE
   // returning any passenger data. This is the check that was missing.
-  const { data: booking, error: bookingError } = await supabase
+  const { data: booking, error: bookingError } = await db
     .from("bookings")
     .select("id, user_id")
     .eq("id", bookingId)
@@ -32,7 +32,7 @@ export async function GET(
     return NextResponse.json({ error: "Forbidden" }, { status: 403 })
   }
 
-  const { data, error } = await supabase
+  const { data, error } = await db
     .from("booking_passengers")
     .select("id, booking_id, title, first_name, middle_name, last_name, date_of_birth, gender, nationality, frequent_flyer, passenger_type, is_primary_contact, passenger_index")
     .eq("booking_id", bookingId)

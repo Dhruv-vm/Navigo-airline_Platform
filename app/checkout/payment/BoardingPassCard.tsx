@@ -1,5 +1,8 @@
 "use client"
 
+/* eslint-disable @next/next/no-img-element -- this card is captured by html2canvas for the PDF boarding pass;
+   plain <img> with fixed sources renders in the capture, next/image's lazy srcset images don't. */
+
 import { forwardRef } from "react"
 import { motion } from "framer-motion"
 import { QRCodeSVG } from "qrcode.react"
@@ -7,18 +10,6 @@ import { getAirlineTheme } from "./boardingPassThemes"
 import { PseudoBarcode } from "./barcode"
 
 export type PassAddon = { id: string; title: string }
-
-const ADDON_ICON: Record<string, string> = {
-  baggage: "🧳",
-  baggage10: "🧳",
-  legroom: "💺",
-  meal: "🍽️",
-  lounge: "🛋️",
-  priority: "🚶",
-  insurance: "🛡️",
-  wifi: "📶",
-  fasttrack: "🏃",
-}
 
 export type BoardingPassCardProps = {
   pnr: string
@@ -35,24 +26,23 @@ export type BoardingPassCardProps = {
   legLabel?: string
   addons?: PassAddon[]
   index?: number
-  // ✅ New — for past/completed trips. The QR is grayed out and covered
+  // For past/completed trips. The QR is grayed out and covered
   // with a lock icon (it should never scan-verify again once the flight
   // has flown), and the whole pass gets a subtle desaturation + an
   // "EXPIRED" ribbon so it reads as a keepsake, not a valid document.
   expired?: boolean
-  // ✅ Smart Check-In / DigiYatra biometric verification indicator
+  // Smart Check-In / DigiYatra biometric verification indicator
   smartBoardingVerified?: boolean
   qrToken?: string
 }
 
-function buildVerifyUrl(pnr: string, legLabel?: string, qrToken?: string) {
+function buildVerifyUrl(pnr: string, qrToken?: string) {
   const base = typeof window !== "undefined" ? window.location.origin : "https://navigo.app"
   if (qrToken) {
     return `${base}/gate/verify?token=${encodeURIComponent(qrToken)}`
   }
-  const params = new URLSearchParams({ pnr })
-  if (legLabel) params.set("leg", legLabel.toLowerCase())
-  return `${base}/gate/verify?${params.toString()}`
+  // Before check-in the code opens check-in for this booking. The gate pass is issued there.
+  return `${base}/check-in?pnr=${encodeURIComponent(pnr)}`
 }
 
 export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps>(function BoardingPassCard(
@@ -72,7 +62,7 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
     addons,
     index = 0,
     expired = false,
-    smartBoardingVerified = true,
+    smartBoardingVerified = false,
     qrToken,
   },
   ref
@@ -80,7 +70,7 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
   const theme = getAirlineTheme(airline)
   const darkTitle = theme.titleColor === "#FFFFFF"
 
-  const verifyUrl = buildVerifyUrl(pnr, legLabel, qrToken)
+  const verifyUrl = buildVerifyUrl(pnr, qrToken)
   const barcodeSeed = `${pnr}:${origin}:${destination}:${legLabel ?? ""}`
 
   return (
@@ -94,11 +84,11 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
       <div
         ref={ref}
         data-pass-color={theme.stripe}
-        className={`relative rounded-2xl overflow-hidden shadow-[0_30px_70px_rgba(0,0,0,0.45)] bg-[#F8F6F0] transition-[filter,opacity] duration-300 ${
+        className={`relative rounded-2xl overflow-hidden shadow-[0_24px_48px_-18px_rgba(15,23,42,0.4)] bg-[#F8F6F0] transition-[filter,opacity] duration-300 ${
           expired ? "grayscale-[0.55] opacity-[0.92]" : ""
         }`}
       >
-        {/* ✅ EXPIRED ribbon — only for completed trips */}
+        {/* EXPIRED ribbon — only for completed trips */}
         {expired && (
           <div className="absolute top-4 -right-11 z-20 rotate-45 w-40 py-1 bg-[#0A1424]/90 border-y border-white/10 text-center pointer-events-none">
             <span className="font-display text-[10px] font-extrabold tracking-[0.2em] uppercase text-slate-300">Trip Completed</span>
@@ -116,20 +106,20 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
 
           <div className="relative flex items-center gap-3 pl-9 pr-4">
             {logoSrc && (
-              <span className="w-10 h-10 rounded-md bg-white flex items-center justify-center overflow-hidden shrink-0 shadow-sm">
+              <span className="w-10 h-10 rounded-md bg-[#fff] flex items-center justify-center overflow-hidden shrink-0 shadow-sm">
                 <img src={logoSrc} alt={airline} className="w-7 h-7 object-contain" />
               </span>
             )}
             <span className="font-display text-base font-bold uppercase tracking-wide whitespace-nowrap" style={{ color: theme.titleColor }}>{airline}</span>
             <span className="hidden sm:flex ml-auto shrink-0 items-center gap-3">
-              <img src="/logo.png" alt="Navigo" className="w-11 h-11 object-contain" />
+              <img src="/brand/mark.png" alt="Navigo" className="w-11 h-11 object-contain" />
               <div className="flex flex-col items-end">
                 <span className="font-display text-[14px] font-extrabold tracking-[0.22em] whitespace-nowrap" style={{ color: theme.titleColor }}>
                   E-BOARDING PASS
                 </span>
                 {smartBoardingVerified && (
                   <span className="inline-flex items-center gap-1 text-[8.5px] font-mono font-bold tracking-widest uppercase text-amber-300 bg-amber-400/20 border border-amber-400/40 px-1.5 py-[1px] rounded-full mt-0.5">
-                    <span>⚡</span> DIGIYATRA VERIFIED
+                    DIGIYATRA READY
                   </span>
                 )}
               </div>
@@ -138,7 +128,7 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
 
           <div className="relative flex items-center justify-center">
             {logoSrc && (
-              <span className="w-9 h-9 rounded-md bg-white flex items-center justify-center overflow-hidden shadow-sm">
+              <span className="w-9 h-9 rounded-md bg-[#fff] flex items-center justify-center overflow-hidden shadow-sm">
                 <img src={logoSrc} alt="" className="w-6 h-6 object-contain" />
               </span>
             )}
@@ -209,10 +199,9 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
                   {addons.map((a) => (
                     <span
                       key={a.id}
-                      className="inline-flex items-center gap-1.5 pl-1.5 pr-2.5 py-1 rounded-full font-display text-[9px] font-bold uppercase tracking-wide"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-display text-[9px] font-bold uppercase tracking-wide"
                       style={{ background: "rgba(212,175,55,0.14)", color: darkTitle ? "#7A5A0A" : theme.stripe }}
                     >
-                      <span className="text-[11px]" aria-hidden>{ADDON_ICON[a.id] ?? "✦"}</span>
                       {a.title}
                     </span>
                   ))}
@@ -248,9 +237,9 @@ export const BoardingPassCard = forwardRef<HTMLDivElement, BoardingPassCardProps
             </div>
 
             <div className="flex items-end justify-between mt-5">
-              <img src="/logo.png" alt="Navigo" className="w-14 h-14 object-contain" />
+              <img src="/brand/mark.png" alt="Navigo" className="w-14 h-14 object-contain" />
 
-              {/* ✅ QR lock — grayed out + covered when expired, so it
+              {/* QR lock — grayed out + covered when expired, so it
                   reads as inert rather than a still-valid boarding QR */}
               <div className="relative">
                 <QRCodeSVG

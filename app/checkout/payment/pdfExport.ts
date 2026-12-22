@@ -1,3 +1,4 @@
+import type { jsPDF } from "jspdf"
 // Requires two packages:
 //   npm install jspdf html2canvas-pro
 //
@@ -20,7 +21,6 @@
 // opacity-modifier class, which this card uses throughout.
 
 const A4_WIDTH_MM = 210
-const A4_HEIGHT_MM = 297
 const MARGIN_X_MM = 12
 const CONTENT_WIDTH_MM = A4_WIDTH_MM - MARGIN_X_MM * 2
 const HEADER_BAND_MM = 28 // sleek executive band height
@@ -48,7 +48,7 @@ async function loadImageDataUrl(url: string): Promise<string | null> {
   }
 }
 
-function drawHeader(pdf: any, logoDataUrl: string | null) {
+function drawHeader(pdf: jsPDF, logoDataUrl: string | null) {
   // 1. Full-width luxury navy band
   pdf.setFillColor(NAVY[0], NAVY[1], NAVY[2])
   pdf.rect(0, 0, A4_WIDTH_MM, HEADER_BAND_MM, "F")
@@ -80,12 +80,12 @@ function drawHeader(pdf: any, logoDataUrl: string | null) {
   pdf.setFont("helvetica", "bold")
   pdf.setFontSize(7)
   pdf.setTextColor(GOLD[0], GOLD[1], GOLD[2])
-  pdf.text("OFFICIAL E-BOARDING PASS", textX, 18)
+  pdf.text("Boarding pass", textX, 18)
 
   pdf.setFont("helvetica", "normal")
   pdf.setFontSize(6.5)
   pdf.setTextColor(148, 163, 184)
-  pdf.text("ELECTRONIC PASSENGER COUPON  ·  SECURE TRAVEL DOCUMENT", textX, 22.5)
+  pdf.text("Navigo demonstration booking", textX, 22.5)
 
   // 6. Right-aligned document status / meta block
   const rightX = A4_WIDTH_MM - MARGIN_X_MM
@@ -93,7 +93,7 @@ function drawHeader(pdf: any, logoDataUrl: string | null) {
   pdf.setFont("helvetica", "bold")
   pdf.setFontSize(6.2)
   pdf.setTextColor(148, 163, 184)
-  pdf.text("DATE OF ISSUE", rightX, 10.5, { align: "right" })
+  pdf.text("Issued", rightX, 10.5, { align: "right" })
 
   pdf.setFont("helvetica", "bold")
   pdf.setFontSize(9)
@@ -109,13 +109,9 @@ function drawHeader(pdf: any, logoDataUrl: string | null) {
     { align: "right" }
   )
 
-  pdf.setFont("helvetica", "bold")
-  pdf.setFontSize(6.8)
-  pdf.setTextColor(GOLD[0], GOLD[1], GOLD[2])
-  pdf.text("navigo.app  ·  VALIDATED", rightX, 20.5, { align: "right" })
 }
 
-function drawFooter(pdf: any, pageNum: number, totalPages: number) {
+function drawFooter(pdf: jsPDF, pageNum: number, totalPages: number) {
   pdf.setDrawColor(212, 175, 55)
   pdf.setLineWidth(0.3)
   pdf.line(MARGIN_X_MM, CONTENT_BOTTOM_MM, A4_WIDTH_MM - MARGIN_X_MM, CONTENT_BOTTOM_MM)
@@ -124,7 +120,7 @@ function drawFooter(pdf: any, pageNum: number, totalPages: number) {
     "• Please arrive at the airport at least 2 hours before domestic departure and 3 hours before international departure.",
     "• Carry a valid government-issued photo ID / passport matching the passenger name shown on this pass at security checkpoints.",
     "• Boarding gates close 40 minutes prior to scheduled departure. Late arrivals may be denied boarding.",
-    "• This is a verified electronic travel document issued via Navigo Booking Systems.",
+    "• Demonstration project: this pass is not valid for travel on a real flight.",
   ]
 
   pdf.setFont("helvetica", "normal")
@@ -142,7 +138,7 @@ function drawFooter(pdf: any, pageNum: number, totalPages: number) {
   pdf.setFontSize(7.2)
   pdf.setTextColor(100, 115, 130)
   pdf.text(
-    `Navigo Aviation Portal  ·  support@navigo.app  ·  Page ${pageNum} of ${totalPages}`,
+    `Navigo, page ${pageNum} of ${totalPages}`,
     A4_WIDTH_MM / 2,
     292,
     { align: "center" }
@@ -206,8 +202,8 @@ export async function exportPassesToPdf(elements: HTMLElement[], filename: strin
     // footer fine print anchored at the bottom of the page.
     let y = CONTENT_TOP_MM
     for (const entry of pagePasses) {
-      const imgData = entry.canvas.toDataURL("image/png")
-      pdf.addImage(imgData, "PNG", MARGIN_X_MM, y, CONTENT_WIDTH_MM, entry.heightMm)
+      const imgData = entry.canvas.toDataURL("image/jpeg", 0.92)
+      pdf.addImage(imgData, "JPEG", MARGIN_X_MM, y, CONTENT_WIDTH_MM, entry.heightMm)
       y += entry.heightMm + PASS_GAP_MM
     }
 

@@ -1,10 +1,20 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
+import { db } from "@/lib/db"
 import { getUserFromRequest } from "@/lib/auth"
 import { getBiometricProfile } from "@/lib/biometrics"
-import { deriveFlightNumber } from "@/app/checkout/payment/bookingUtils"
+import { deriveFlightNumber } from "@/lib/flight-utils"
+import { LIMITS, clientIp, limit } from "@/lib/rate-limit"
+
+// Rows from lib/db's query builder are untyped JSON; this route only reads named columns from them.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Row = any
+
+// Same message for a wrong PNR and a wrong name, so PNRs can't be guessed one at a time.
+const NOT_FOUND = "We couldn't find a booking with that PNR and last name. Please check both and try again."
 
 export async function POST(req: Request) {
+  const blocked = await limit([["pnr-ip", clientIp(req), LIMITS.pnrIp, LIMITS.pnrWindow]])
+  if (blocked) return blocked
   try {
     const body = await req.json()
     const pnr = (body?.pnr || "").trim().toUpperCase()
@@ -15,7 +25,7 @@ export async function POST(req: Request) {
     }
 
     // 1. Fetch booking record
-    const { data: booking, error: bErr } = await supabase
+    const { data: booking, error: bErr } = await db
       .from("bookings")
       .select("*")
       .eq("pnr", pnr)
@@ -23,7 +33,7 @@ export async function POST(req: Request) {
 
     if (bErr || !booking) {
       return NextResponse.json(
-        { error: `No active booking found for PNR ${pnr}. Please verify your reference code.` },
+        { error: NOT_FOUND },
         { status: 404 }
       )
     }
@@ -31,21 +41,25 @@ export async function POST(req: Request) {
     // 2. Fetch passengers, flight instances, and seats in parallel
     const instanceIds = [booking.depart_flight_instance_id, booking.return_flight_instance_id].filter(Boolean)
     
-    const [passengersRes, instancesRes, seatsRes] = await Promise.all([
-      supabase
+    const [passengersRes, instancesRes, seatsRes, checkInsRes] = await Promise.all([
+      db
         .from("booking_passengers")
         .select("id, booking_id, passenger_index, passenger_type, title, first_name, last_name, email, is_primary_contact")
         .eq("booking_id", booking.id)
         .order("passenger_index", { ascending: true }),
       instanceIds.length > 0
-        ? supabase
+        ? db
             .from("flight_instances")
-            .select("id, travel_date, gate, flights(id, airline, origin, destination, departure_time, arrival_time, aircraft)")
+            .select("id, travel_date, gate, status, flights(id, flight_number, airline, origin, destination, departure_time, arrival_time, aircraft)")
             .in("id", instanceIds)
         : Promise.resolve({ data: [] }),
-      supabase
+      db
         .from("booking_seats")
         .select("flight_instance_id, passenger_id, seat_number, cabin_class")
+        .eq("booking_id", booking.id),
+      db
+        .from("smart_checkins")
+        .select("passenger_id, flight_instance_id, status, method")
         .eq("booking_id", booking.id),
     ])
 
@@ -62,16 +76,20 @@ export async function POST(req: Request) {
           { status: 400 }
         )
       }
-      const match = paxList.some((p: any) => (p.last_name || "").toLowerCase() === lastName)
+      const match = paxList.some((p: Row) => (p.last_name || "").toLowerCase() === lastName)
       if (!match) {
         return NextResponse.json(
-          { error: `Last name "${body?.lastName || ""}" does not match booking record for PNR ${pnr}.` },
-          { status: 400 }
+          { error: NOT_FOUND },
+          { status: 404 }
         )
       }
     }
 
-    const instanceMap = new Map((instancesRes.data || []).map((inst: any) => [inst.id, inst]))
+    if (booking.status !== "confirmed") {
+      return NextResponse.json({ error: `This booking is ${booking.status}, so it can't be checked in.` }, { status: 409 })
+    }
+
+    const instanceMap = new Map<string, Row>((instancesRes.data || []).map((inst: Row) => [inst.id, inst]))
     const seats = seatsRes.data || []
 
     // 5. Build legs
@@ -83,14 +101,15 @@ export async function POST(req: Request) {
         legLabel: booking.return_flight_instance_id ? "Departure" : null,
         flightInstanceId: inst.id,
         airline: f?.airline || "Navigo Airlines",
-        flightNumber: deriveFlightNumber(f?.airline || "Navigo", inst.id),
+        flightNumber: f?.flight_number || deriveFlightNumber(f?.airline, f?.id),
         origin: f?.origin || "DEL",
         destination: f?.destination || "BLR",
         travelDate: inst.travel_date,
         departureTime: f?.departure_time,
         arrivalTime: f?.arrival_time,
         aircraft: f?.aircraft || "Airbus A320neo",
-        gate: inst.gate || "G4",
+        gate: inst.gate || "TBA",
+        status: inst.status,
       })
     }
 
@@ -101,36 +120,25 @@ export async function POST(req: Request) {
         legLabel: "Return",
         flightInstanceId: inst.id,
         airline: f?.airline || "Navigo Airlines",
-        flightNumber: deriveFlightNumber(f?.airline || "Navigo", inst.id),
+        flightNumber: f?.flight_number || deriveFlightNumber(f?.airline, f?.id),
         origin: f?.origin || "BLR",
         destination: f?.destination || "DEL",
         travelDate: inst.travel_date,
         departureTime: f?.departure_time,
         arrivalTime: f?.arrival_time,
         aircraft: f?.aircraft || "Airbus A320neo",
-        gate: inst.gate || "G4",
+        gate: inst.gate || "TBA",
+        status: inst.status,
       })
     }
 
     if (legs.length === 0) {
-      legs.push({
-        legLabel: null,
-        flightInstanceId: booking.depart_flight_instance_id || "flt-inst-01",
-        airline: "Navigo Airlines",
-        flightNumber: "NVG-302",
-        origin: "DEL",
-        destination: "BLR",
-        travelDate: new Date().toISOString().split("T")[0],
-        departureTime: "06:00:00",
-        arrivalTime: "08:30:00",
-        aircraft: "Airbus A320neo",
-        gate: "G4",
-      })
+      return NextResponse.json({ error: "We couldn't find the flight for this booking. Please contact support." }, { status: 404 })
     }
 
     // 6. Check Biometric Profile strictly for authenticated owner
     let hasBiometricProfile = false
-    let biometricProfileInfo: any = null
+    let biometricProfileInfo: Row = null
     if (isOwner && booking.user_id) {
       const biometricProfile = await getBiometricProfile(booking.user_id)
       if (biometricProfile && biometricProfile.isActive) {
@@ -150,7 +158,7 @@ export async function POST(req: Request) {
       return `${u[0]}***${u[u.length - 1]}@${d}`
     }
 
-    const formattedPassengers = paxList.map((p) => {
+    const formattedPassengers = paxList.map((p: Row) => {
       const rawEmail = p.email || booking.contact_email
       return {
         id: p.id,
@@ -163,7 +171,7 @@ export async function POST(req: Request) {
       }
     })
 
-    const formattedSeats = (seats || []).map((s) => ({
+    const formattedSeats = (seats || []).map((s: Row) => ({
       flightInstanceId: s.flight_instance_id,
       passengerId: s.passenger_id,
       seatNumber: s.seat_number,
@@ -181,12 +189,16 @@ export async function POST(req: Request) {
         legs,
         passengers: formattedPassengers,
         seats: formattedSeats,
+        checkIns: (checkInsRes.data || []).map((c: Row) => ({
+          passengerId: c.passenger_id, flightInstanceId: c.flight_instance_id, status: c.status, method: c.method,
+        })),
       },
+      isOwner,
       hasBiometricProfile,
       biometricProfile: biometricProfileInfo,
       canSmartCheckIn: true,
     })
-  } catch (err: any) {
+  } catch {
     console.error("Check-in PNR verification error occurred")
     return NextResponse.json({ error: "Failed to verify booking reference" }, { status: 500 })
   }

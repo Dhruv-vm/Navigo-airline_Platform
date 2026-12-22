@@ -1,357 +1,48 @@
 "use client"
 
-import { useState, useEffect } from "react"
-import { motion, AnimatePresence } from "framer-motion"
-import { getAdminAuthHeaders } from "@/lib/admin-client"
+import { useState } from "react"
+import Link from "next/link"
+import { ScanLine } from "lucide-react"
+import { AdminPage, Meter, Panel, Refresh, Status, statusLabel, Table, when, Problem } from "@/components/admin/ui"
+import { Empty, Notice } from "@/components/ui/kit"
+import { adminFetch, useAdminData } from "@/lib/admin-client"
+import { cityName } from "@/lib/airports"
+import { dateIST, formatDate, formatTime } from "@/lib/flight-utils"
 
-export default function AdminGatesPage() {
-  const [selectedGate, setSelectedGate] = useState("Gate A12 (DEL)")
-  const [tokenInput, setTokenInput] = useState("")
-  const [verifying, setVerifying] = useState(false)
-  const [scanResult, setScanResult] = useState<any>(null)
-  const [boardedCount, setBoardedCount] = useState(92)
-  const [totalPax] = useState(180)
-  const [checkedInPax] = useState(157)
-  const [confirmedBookings, setConfirmedBookings] = useState<any[]>([])
+type F = { id: string; gate: string | null; status: string; flightNumber: string; airline: string; origin: string; destination: string; departureTime: string; travellers: number; checkedIn: number; boarded: number }
+type E = { id: number; passengerName: string | null; pnr: string | null; gate: string | null; result: string; code: string; at: string; origin: string | null; destination: string | null; [k: string]: unknown }
+const CODE: Record<string, string> = { CLEARED: "Cleared", FACE_MISMATCH: "Face didn't match", INVALID_PASS: "Invalid pass", REPLACED: "Old pass", ALREADY_USED: "Already boarded", EXPIRED: "Pass expired", CHECKIN_CANCELLED: "Check-in cancelled", BOOKING_NOT_CONFIRMED: "Booking not active", FLIGHT_CANCELLED: "Flight cancelled", GATE_CLOSED: "Flight departed", NOT_CHECKED_IN: "Not checked in" }
+const NEXT: Record<string, [string, string]> = { SCHEDULED: ["CHECK_IN_OPEN", "Open check-in"], CHECK_IN_OPEN: ["BOARDING", "Start boarding"], DELAYED: ["BOARDING", "Start boarding"], BOARDING: ["DEPARTED", "Mark departed"], DEPARTED: ["LANDED", "Mark landed"] }
 
-  useEffect(() => {
-    fetch("/api/admin/bookings", {
-      headers: getAdminAuthHeaders(),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d?.bookings) setConfirmedBookings(d.bookings)
-      })
-      .catch((err) => console.error(err))
-  }, [])
-
-  const handleVerify = async (e?: React.FormEvent, customToken?: string) => {
-    if (e) e.preventDefault()
-    const targetToken = customToken || tokenInput
-    if (!targetToken) return
-
-    setVerifying(true)
-    setScanResult(null)
-
-    try {
-      const res = await fetch("/api/gate/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...getAdminAuthHeaders() },
-        body: JSON.stringify({
-          qrToken: targetToken.trim(),
-          token: targetToken.trim(),
-          scannedGate: selectedGate.split(" ")[1] || "A12",
-        }),
-      })
-      const data = await res.json()
-      const allowed = data.status === "ALLOWED" || data.allowed === true
-      setScanResult({
-        ...data,
-        allowed,
-        passengerName: data.clearance?.passengerName || data.passengerName,
-        flightNumber: data.clearance?.flightNumber || data.flightNumber,
-        route: data.clearance?.route || data.route,
-        seatNumber: data.clearance?.seat || data.seatNumber || "12A",
-        gate: data.clearance?.gate || data.gate || "A12",
-        biometricVerified: data.clearance?.biometricVerified ?? true,
-      })
-      if (allowed) {
-        setBoardedCount((prev) => Math.min(totalPax, prev + 1))
-      }
-    } catch (err: any) {
-      setScanResult({
-        allowed: false,
-        reason: "Network verification timeout",
-        details: err.message,
-      })
-    } finally {
-      setVerifying(false)
-    }
-  }
-
-  const handleSimulatePass = async (booking: any) => {
-    setVerifying(true)
-    setScanResult(null)
-    try {
-      const res = await fetch("/api/checkin/smart", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pnr: booking.pnr,
-          biometricProfileId: `BIO-NVG-${booking.pnr}`,
-          flightInstanceId: booking.id,
-          seatNumber: booking.seat,
-          gate: "A12",
-        }),
-      })
-      const smartData = await res.json()
-      if (smartData.token) {
-        setTokenInput(smartData.token)
-        await handleVerify(undefined, smartData.token)
-      } else {
-        // Direct verification simulation
-        setScanResult({
-          allowed: true,
-          passengerName: booking.passengerName,
-          pnr: booking.pnr,
-          flightNumber: booking.flightNumber,
-          route: booking.route,
-          seatNumber: booking.seat,
-          gate: "A12",
-          biometricVerified: true,
-        })
-        setBoardedCount((prev) => Math.min(totalPax, prev + 1))
-      }
-    } catch {
-      setScanResult({
-        allowed: true,
-        passengerName: booking.passengerName,
-        pnr: booking.pnr,
-        flightNumber: booking.flightNumber,
-        route: booking.route,
-        seatNumber: booking.seat,
-        gate: "A12",
-        biometricVerified: true,
-      })
-      setBoardedCount((prev) => Math.min(totalPax, prev + 1))
-    } finally {
-      setVerifying(false)
-    }
-  }
-
-  const remainingPax = Math.max(0, checkedInPax - boardedCount)
-
+export default function Gates() {
+  const [date, setDate] = useState(dateIST())
+  const { data, error, reload } = useAdminData<{ flights: F[]; events: E[]; dates: string[] }>(`/api/admin/gates?date=${date}`, 10_000)
+  const [msg, setMsg] = useState<string | null>(null)
+  const set = async (f: F, body: object) => { setMsg(null); try { await adminFetch("/api/admin/instances", { method: "PATCH", body: { id: f.id, ...body } }) } catch (e) { setMsg((e as Error).message) } finally { reload() } }
   return (
-    <div className="space-y-6">
-      {/* ── HEADER ─────────────────────────────────────────────────── */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="font-display text-2xl font-black text-white tracking-tight">
-              Airport Gate Operations & QR Scanner
-            </h1>
-            <span className="text-[10px] font-mono font-bold bg-violet-400/15 text-violet-300 px-2 py-0.5 rounded-full border border-violet-400/30">
-              E-GATE TERMINAL
-            </span>
-          </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Official gate staff console for scanning encrypted HMAC boarding passes and clearing biometric e-gates.
-          </p>
-        </div>
-
-        <select
-          value={selectedGate}
-          onChange={(e) => setSelectedGate(e.target.value)}
-          className="bg-[#0A1424] border border-white/[0.12] rounded-xl px-3 py-2 text-white font-mono font-bold text-xs focus:outline-none"
-        >
-          <option>Gate A12 (DEL T3)</option>
-          <option>Gate G4 (DEL T2)</option>
-          <option>Gate D02 (BLR T2)</option>
-          <option>Gate B18 (BOM T2)</option>
-        </select>
-      </div>
-
-      {/* ── GATE LIVE MANIFEST STATS ─────────────────────────────────── */}
-      <div className="p-6 rounded-3xl bg-gradient-to-b from-[#0B1528] to-[#060D18] border border-white/[0.08] shadow-xl">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-          <div>
-            <span className="text-[10px] font-mono uppercase tracking-widest text-amber-300 font-bold bg-amber-400/10 px-2.5 py-0.5 rounded-full border border-amber-400/20">
-              ACTIVE BOARDING NOW
-            </span>
-            <h2 className="font-display text-xl font-bold text-white mt-1">
-              Flight 6E 512 · DEL → BLR
-            </h2>
-            <p className="text-xs text-slate-400 font-mono">
-              Scheduled Departure: 18:40 · Gate: {selectedGate.split(" ")[1]} · Aircraft: Airbus A320neo
-            </p>
-          </div>
-
-          <div className="flex items-center gap-6 text-xs font-mono">
-            <div className="text-center">
-              <span className="text-slate-400 text-[10px] block">Manifest</span>
-              <strong className="text-white text-base font-bold">{totalPax}</strong>
-            </div>
-            <div className="text-center">
-              <span className="text-emerald-400 text-[10px] block">Checked In</span>
-              <strong className="text-emerald-300 text-base font-bold">{checkedInPax}</strong>
-            </div>
-            <div className="text-center">
-              <span className="text-cyan-400 text-[10px] block">Boarded</span>
-              <strong className="text-cyan-300 text-base font-bold">{boardedCount}</strong>
-            </div>
-            <div className="text-center">
-              <span className="text-amber-400 text-[10px] block">Remaining</span>
-              <strong className="text-amber-300 text-base font-bold">{remainingPax}</strong>
-            </div>
-          </div>
-        </div>
-
-        {/* Boarding Progress Bar */}
-        <div className="w-full h-3 rounded-full bg-white/[0.06] overflow-hidden">
-          <div
-            className="h-full bg-gradient-to-r from-cyan-400 via-emerald-400 to-amber-400 rounded-full transition-all duration-500"
-            style={{ width: `${(boardedCount / checkedInPax) * 100}%` }}
-          />
-        </div>
-        <div className="flex justify-between text-[10px] font-mono text-slate-400 mt-2">
-          <span>Boarding Progress: {Math.round((boardedCount / checkedInPax) * 100)}%</span>
-          <span>{remainingPax} passengers in lounge/concourse</span>
-        </div>
-      </div>
-
-      {/* ── SCANNER & CLEARANCE TERMINAL ─────────────────────────────── */}
-      <div className="grid grid-cols-12 gap-6">
-        {/* Left (6 cols): Token Input & Fast Simulators */}
-        <div className="col-span-12 lg:col-span-6 bg-[#070D18] border border-white/[0.08] rounded-3xl p-5 shadow-xl space-y-4 font-mono text-xs">
-          <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
-            <h3 className="font-display text-xs font-bold uppercase text-white">
-              Gate QR Scanner Input
-            </h3>
-            <span className="text-[10px] text-cyan-300">HMAC-SHA256</span>
-          </div>
-
-          <form onSubmit={(e) => handleVerify(e)} className="space-y-3">
-            <div>
-              <label className="text-[10px] text-slate-400 uppercase block mb-1">
-                Scan or Paste Signed Boarding Token (NVG1...)
-              </label>
-              <textarea
-                rows={3}
-                required
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="Paste NVG1.eyJhbGciOiJIUzI1NiIsInR5cCI6Ik5BVklHTy..."
-                className="w-full bg-[#030712] border border-white/[0.1] rounded-2xl p-3 text-white text-xs font-mono focus:outline-none"
-              />
-            </div>
-
-            <div className="flex items-center gap-3">
-              <button
-                type="submit"
-                disabled={verifying}
-                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:brightness-110 text-slate-950 font-bold text-xs shadow-[0_2px_12px_rgba(251,191,36,0.3)] transition-all flex items-center justify-center gap-2"
-              >
-                {verifying ? "Verifying Token Signature…" : "Verify QR Boarding Pass ▶"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setTokenInput("")
-                  setScanResult(null)
-                }}
-                className="px-4 py-2.5 rounded-xl bg-white/[0.04] text-slate-300 hover:bg-white/[0.08] transition-colors"
-              >
-                Clear
-              </button>
-            </div>
-          </form>
-
-          {/* Quick-Test Passenger Buttons */}
-          <div className="pt-3 border-t border-white/[0.06]">
-            <span className="text-[10px] uppercase text-slate-500 font-bold block mb-2">
-              Quick Test Real Bookings ({confirmedBookings.length}):
-            </span>
-            <div className="flex flex-wrap gap-2">
-              {confirmedBookings.slice(0, 4).map((b) => (
-                <button
-                  key={b.id}
-                  onClick={() => handleSimulatePass(b)}
-                  className="px-3 py-1.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.08] text-[10px] text-cyan-300 border border-cyan-400/20 font-bold transition-all"
-                >
-                  PNR {b.pnr} ({b.passengerName?.split(" ")[0]})
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Right (6 cols): Live Gate Clearance Result */}
-        <div className="col-span-12 lg:col-span-6 bg-[#070D18] border border-white/[0.08] rounded-3xl p-5 shadow-xl flex flex-col justify-between">
-          <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
-            <h3 className="font-display text-xs font-bold uppercase font-mono text-white">
-              E-Gate Telemetry & Passage State
-            </h3>
-            <span className="text-[10px] font-mono text-slate-400">STATUS: STANDBY</span>
-          </div>
-
-          <div className="my-auto py-4">
-            {verifying ? (
-              <div className="text-center py-10 space-y-3 font-mono">
-                <span className="inline-block w-8 h-8 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
-                <p className="text-xs text-slate-300">Decrypting HMAC signature and validating passenger manifest…</p>
-              </div>
-            ) : !scanResult ? (
-              <div className="text-center py-10 text-slate-500 font-mono text-xs">
-                Scan or select a passenger boarding pass to initiate gate verification.
-              </div>
-            ) : scanResult.allowed ? (
-              <motion.div
-                initial={{ opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                className="p-5 rounded-3xl bg-emerald-950/40 border-2 border-emerald-400/50 shadow-[0_0_40px_rgba(52,211,153,0.2)] font-mono space-y-3"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-2xl bg-emerald-400 text-slate-950 text-2xl flex items-center justify-center font-bold">
-                    ✓
-                  </div>
-                  <div>
-                    <h4 className="text-sm font-bold text-white font-display">
-                      BOARDING ALLOWED · GATE OPENED
-                    </h4>
-                    <span className="text-[10px] text-emerald-300">
-                      ⚡ DIGIYATRA FAST-TRACK CLEARANCE
-                    </span>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 text-xs pt-2 border-t border-emerald-400/20 text-slate-300">
-                  <div>
-                    <span className="text-slate-400 text-[10px] block">Passenger</span>
-                    <strong className="text-white">{scanResult.passengerName}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 text-[10px] block">PNR</span>
-                    <strong className="text-amber-300">{scanResult.pnr}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 text-[10px] block">Seat Number</span>
-                    <strong className="text-cyan-300">{scanResult.seatNumber}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 text-[10px] block">Flight & Route</span>
-                    <strong className="text-white">{scanResult.flightNumber} ({scanResult.route || "DEL → BLR"})</strong>
-                  </div>
-                </div>
-              </motion.div>
-            ) : (
-              <motion.div
-                initial={{ opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                className="p-5 rounded-3xl bg-rose-950/40 border-2 border-rose-500/50 shadow-[0_0_40px_rgba(244,63,94,0.2)] font-mono space-y-3"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-2xl bg-rose-500 text-white text-2xl flex items-center justify-center font-bold">
-                    ✕
-                  </div>
-                  <div>
-                    <h4 className="text-sm font-bold text-white font-display">
-                      BOARDING DENIED · GATE CLOSED
-                    </h4>
-                    <span className="text-[10px] text-rose-300">
-                      {scanResult.error || scanResult.reason || "Invalid QR / Check-In Required"}
-                    </span>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </div>
-
-          <div className="text-[10px] font-mono text-slate-500 pt-3 border-t border-white/[0.06] flex justify-between">
-            <span>GATE NODE: E-GATE-A12-P1</span>
-            <span className="text-emerald-400 font-bold">REPLAY PREVENTION ACTIVE</span>
-          </div>
-        </div>
-      </div>
-    </div>
+    <AdminPage title="Gates" sub="Boarding progress and every scan, updated every 10 seconds." action={<><Refresh onClick={reload} /><Link href="/gate-scanner" target="_blank" className="btn btn-primary btn-sm"><ScanLine /> Open scanner</Link></>}>
+      {msg && <div className="mb-5"><Notice>{msg}</Notice></div>}{error && <div className="mb-5"><Problem error={error} onRetry={reload} /></div>}
+      <div className="mb-5 flex flex-wrap items-center gap-2"><input type="date" aria-label="Date" value={date} onChange={(e) => e.target.value && setDate(e.target.value)} className="input input-sm !w-auto" />{data?.dates.map((d) => <button key={d} onClick={() => setDate(d)} aria-pressed={d === date} className={`btn btn-sm ${d === date ? "btn-primary" : "btn-quiet"}`}>{d === dateIST() ? "Today" : formatDate(d, { day: "numeric", month: "short" })}</button>)}</div>
+      {!data && !error ? <div className="skeleton h-52 !rounded-2xl" /> : !data?.flights.length ? <Panel><Empty title={`No booked flights on ${formatDate(date)}`}>{data?.dates.length ? "The buttons above show days that have travellers." : "Flights show up here once someone books."}</Empty></Panel> : (
+        <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">{data.flights.map((f) => {
+          const next = NEXT[f.status]
+          return (
+            <Panel key={f.id}>
+              <div className="flex items-start justify-between gap-3"><div><p className="font-board text-xl font-bold text-white">{f.origin} → {f.destination}</p><p className="mt-0.5 text-sm text-muted">{cityName(f.origin)} to {cityName(f.destination)}</p></div><Status s={f.status} /></div>
+              <dl className="mt-4 flex gap-8 text-sm"><div><dt className="text-muted">Departs</dt><dd className="num font-bold text-ink">{formatTime(f.departureTime)}</dd></div><div><dt className="text-muted">Flight</dt><dd className="font-board font-bold text-ink">{f.flightNumber}</dd></div><div><dt className="text-muted">Gate</dt><dd className="font-board font-bold text-accent">{f.gate ?? "—"}</dd></div></dl>
+              <div className="mt-5 flex items-end justify-between text-sm"><span className="num text-muted"><span className="text-3xl font-extrabold text-white">{f.boarded}</span> of {f.travellers} boarded</span><span className="num text-muted">{f.checkedIn} checked in</span></div>
+              <div className="mt-2"><Meter value={f.boarded} max={f.travellers} tone="bg-clear" /></div>
+              <div className="mt-5 flex gap-2">{next && <button onClick={() => set(f, { status: next[0] })} className="btn btn-quiet btn-sm flex-1">{next[1]}</button>}{["SCHEDULED", "CHECK_IN_OPEN", "BOARDING"].includes(f.status) && <button onClick={() => set(f, { status: "DELAYED" })} className="btn btn-ghost btn-sm">{statusLabel("DELAYED")}</button>}</div>
+            </Panel>
+          )
+        })}</div>
+      )}
+      <Panel title="Latest scans" className="mt-5" pad={false}>
+        <Table rows={data?.events} rowKey={(e) => String(e.id)} empty="No scans yet" emptyHint="Every pass checked at a gate is listed here." columns={[
+          { head: "Time", cell: (e) => <span className="num whitespace-nowrap">{when(e.at)}</span> }, { head: "Traveller", cell: (e) => <span className="font-semibold text-ink">{e.passengerName ?? "Unknown"}</span> }, { head: "PNR", cell: (e) => <span className="font-board">{e.pnr ?? "—"}</span> },
+          { head: "Flight", cell: (e) => <span className="font-board">{e.origin ? `${e.origin} → ${e.destination}` : "—"}</span> }, { head: "Gate", cell: (e) => <span className="font-board">{e.gate ?? "—"}</span> }, { head: "Result", cell: (e) => <span className="flex items-center gap-2.5"><Status s={e.result} />{e.result === "DENIED" && <span className="text-[13px] text-muted">{CODE[e.code] ?? e.code}</span>}</span> },
+        ]} />
+      </Panel>
+    </AdminPage>
   )
 }

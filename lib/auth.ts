@@ -1,29 +1,16 @@
 import jwt from "jsonwebtoken"
+import { getJwtSecret } from "@/lib/secret"
+import { USER_COOKIE, sessionToken } from "@/lib/auth-cookie"
 
-export type AuthUser = {
-  userId: string
-  email: string
-}
+export type AuthUser = { userId: string; email: string; isAdmin?: boolean; role?: string }
 
-/**
- * Reads the "Authorization: Bearer <token>" header from an incoming
- * request and verifies it against JWT_SECRET.
- *
- * Returns null if there's no token, it's malformed, or it's expired/invalid —
- * callers should treat null as "not logged in" and respond 401.
- */
+/** Verifies the session cookie (or a Bearer header from scripts). Null means not logged in. */
 export function getUserFromRequest(req: Request): AuthUser | null {
-  const authHeader = req.headers.get("authorization")
-  if (!authHeader || !authHeader.startsWith("Bearer ")) return null
-
-  const token = authHeader.slice("Bearer ".length).trim()
+  const token = sessionToken(req, USER_COOKIE)
   if (!token) return null
-
   try {
-    const secret = process.env.JWT_SECRET || "navigo_jwt_secret_token_2026"
-    const decoded = jwt.verify(token, secret) as AuthUser
-    return decoded
-  } catch (err) {
+    return jwt.verify(token, getJwtSecret()) as AuthUser
+  } catch {
     return null
   }
 }

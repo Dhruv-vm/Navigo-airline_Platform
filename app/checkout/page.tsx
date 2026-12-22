@@ -34,7 +34,7 @@ function CheckoutRouter() {
   }, [router, searchParams])
 
   return (
-    <div className="min-h-screen bg-[#020617] flex flex-col items-center justify-center text-slate-400 font-mono text-xs gap-3">
+    <div className="min-h-screen bg-[#020617] flex flex-col items-center justify-center text-slate-400 font-board text-xs gap-3">
       <div className="w-8 h-8 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
       <span>Initializing Navigo Checkout Itinerary…</span>
     </div>
@@ -45,7 +45,7 @@ export default function CheckoutPage() {
   return (
     <Suspense
       fallback={
-        <div className="min-h-screen bg-[#020617] flex items-center justify-center text-slate-400 font-mono text-xs">
+        <div className="min-h-screen bg-[#020617] flex items-center justify-center text-slate-400 font-board text-xs">
           Loading checkout…
         </div>
       }

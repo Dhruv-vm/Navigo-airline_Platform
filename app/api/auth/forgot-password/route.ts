@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
+import { db } from "@/lib/db"
 import crypto from "crypto"
+import { LIMITS, clientIp, limit } from "@/lib/rate-limit"
+import { sendPasswordReset } from "@/lib/mail"
 
 export async function POST(req: Request) {
+  const blocked = await limit([["reset-ip", clientIp(req), LIMITS.resetIp, LIMITS.resetWindow]])
+  if (blocked) return blocked
   try {
     const body = await req.json()
     const { email } = body
@@ -17,10 +21,10 @@ export async function POST(req: Request) {
     const cleanEmail = email.trim().toLowerCase()
 
     // Check if user exists
-    const { data: user, error: userError } = await supabase
+    const { data: user, error: userError } = await db
       .from("users")
       .select("id")
-      .ilike("email", cleanEmail)
+      .eq("email", cleanEmail)
       .maybeSingle()
 
     if (userError || !user) {
@@ -37,7 +41,7 @@ export async function POST(req: Request) {
     const expiry = new Date(Date.now() + 1000 * 60 * 15)
 
     // Save token in DB
-    const { error: updateError } = await supabase
+    const { error: updateError } = await db
       .from("users")
       .update({
         reset_token: token,
@@ -53,17 +57,14 @@ export async function POST(req: Request) {
       )
     }
 
-    // Server-side only: never return the reset token or link over the network to the client
-    if (process.env.NODE_ENV !== "production") {
-      const origin = req.headers.get("origin") || req.headers.get("referer")?.replace(/\/$/, "") || "http://localhost:3000"
-      console.log("Password reset link generated for server logs only:", `${origin}/reset-password?token=${token}`)
-    }
+    // The link goes only by email (lib/mail). Without a mail key, development prints it to the server log.
+    await sendPasswordReset(cleanEmail, token)
 
     return NextResponse.json({
       message: "If an account exists with this email, password reset instructions have been sent.",
     })
 
-  } catch (err) {
+  } catch {
     console.error("Forgot password error occurred")
     return NextResponse.json(
       { error: "Failed to process password reset request" },

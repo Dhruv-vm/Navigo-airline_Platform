@@ -1,752 +1,195 @@
 "use client"
 
-import { useState, useEffect, useRef } from "react"
-import { useRouter, useSearchParams } from "next/navigation"
-import { DateRange } from "react-date-range"
-import "react-date-range/dist/styles.css"
-import "react-date-range/dist/theme/default.css"
+import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useRouter } from "next/navigation"
+import { ArrowLeftRight, CalendarDays, Minus, PlaneLanding, PlaneTakeoff, Plus, Search, Users } from "lucide-react"
+import FareCalendar from "@/components/ui/fare-calendar"
+import { airports } from "@/lib/airports"
+import { dateIST, formatDate, inr, travellersLabel } from "@/lib/flight-utils"
 
-// ✅ NEW — the From/To fields used to be plain free-text inputs, so DXB
-// and NRT (the new Emirates/Japan Airlines routes) technically already
-// worked if you happened to type the right 3-letter code, but nothing on
-// the page told you they existed, and the city label under the code only
-// recognized DEL/BLR. This list is now the single source of truth for
-// both the picker dropdown and the city label.
-const AIRPORTS = [
-  { code: "DEL", city: "Delhi",         name: "Indira Gandhi Intl" },
-  { code: "BLR", city: "Bengaluru",     name: "Kempegowda Intl" },
-  { code: "BOM", city: "Mumbai",        name: "Chhatrapati Shivaji Intl" },
-  { code: "MAA", city: "Chennai",       name: "Chennai Intl" },
-  { code: "HYD", city: "Hyderabad",     name: "Rajiv Gandhi Intl" },
-  { code: "CCU", city: "Kolkata",       name: "Netaji Subhas Chandra Bose Intl" },
-  { code: "DXB", city: "Dubai",         name: "Dubai Intl" },
-  { code: "SIN", city: "Singapore",     name: "Changi Airport" },
-  { code: "SFO", city: "San Francisco", name: "San Francisco Intl" },
-]
+export type SearchState = { origin: string; destination: string; depart: string; ret: string | null; pax: number; children?: number; infants?: number }
+type Panel = "from" | "to" | "dates" | "pax" | null
 
-function airportFor(code: string) {
-  return AIRPORTS.find((a) => a.code === code)
+const addDays = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10)
+const cityOf = (code: string) => airports.find((a) => a.code === code)
+
+export const searchUrl = (s: SearchState) =>
+  `/flights?${new URLSearchParams({ origin: s.origin, destination: s.destination, depart: s.depart, ...(s.ret ? { return: s.ret } : {}), pax: String(s.pax), ...(s.children ? { children: String(s.children) } : {}), ...(s.infants ? { infants: String(s.infants) } : {}), mode: s.ret ? "roundtrip" : "oneway" })}`
+
+function AirportList({ value, exclude, onPick }: { value: string; exclude: string; onPick: (c: string) => void }) {
+  const [q, setQ] = useState("")
+  const list = airports.filter((a) => a.code !== exclude && `${a.city} ${a.code} ${a.name}`.toLowerCase().includes(q.trim().toLowerCase()))
+  return (
+    <div>
+      <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && list[0]) { e.preventDefault(); onPick(list[0].code) } }} placeholder="City or airport code" aria-label="Search airports" className="input mb-2" />
+      <ul className="max-h-72 overflow-y-auto">
+        {list.map((a) => (
+          <li key={a.code}>
+            <button type="button" onClick={() => onPick(a.code)} className={`flex w-full items-center gap-3 rounded-[10px] px-3 py-2.5 text-left transition-colors hover:bg-white/[0.07] ${a.code === value ? "bg-amber-glow/10" : ""}`}>
+              <span className="font-board w-11 text-[15px] font-bold text-sky-signal">{a.code}</span>
+              <span className="min-w-0"><span className="block font-bold text-ink">{a.city}</span><span className="block truncate text-[13px] text-muted">{a.name}</span></span>
+            </button>
+          </li>
+        ))}
+        {!list.length && <li className="px-3 py-4 text-sm text-muted">Navigo doesn&apos;t fly there yet.</li>}
+      </ul>
+    </div>
+  )
 }
 
-function toDateOnly(date: Date): string {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, "0")
-  const day = String(date.getDate()).padStart(2, "0")
-  return `${year}-${month}-${day}`
+type DayFare = { date: string; price: number | null }
+
+/** Lowest all-in fare for each of the next 14 days, inside the search card. Tap a day to pick it. */
+function InlineFares({ origin, destination, depart, onPick }: { origin: string; destination: string; depart: string; onPick: (d: string) => void }) {
+  const key = origin + destination
+  const [st, setSt] = useState<{ key: string; fares: DayFare[] }>({ key: "", fares: [] })
+  useEffect(() => {
+    const c = new AbortController()
+    fetch(`/api/fares?origin=${origin}&destination=${destination}&days=14`, { signal: c.signal })
+      .then((r) => (r.ok ? r.json() : null)).then((d) => setSt({ key: origin + destination, fares: d?.fares ?? [] })).catch(() => {})
+    return () => c.abort()
+  }, [origin, destination])
+  const fares = st.key === key ? st.fares : []
+  const prices = fares.map((f) => f.price).filter((p): p is number => p !== null)
+  const low = prices.length ? Math.min(...prices) : 0, high = prices.length ? Math.max(...prices) : 1
+  return (
+    <div className="mt-4 border-t border-line pt-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[13px]">
+        <p className="font-semibold text-ink">Lowest all-in fare per day</p>
+        <p className="flex items-center gap-3 text-muted"><span className="flex items-center gap-1.5"><i className="h-2 w-2 rounded-sm bg-clear" />Cheapest</span><span className="flex items-center gap-1.5"><i className="h-2 w-2 rounded-sm bg-amber-glow" />Your date</span></p>
+      </div>
+      <div className="-mx-1 overflow-x-auto px-1 [scrollbar-width:none]">
+        <div className="flex min-w-[640px] gap-1" role="group" aria-label="Lowest fare for the next 14 days">
+          {(fares.length ? fares : Array.from({ length: 14 }, () => null)).map((f, i) => {
+            if (!f) return <div key={i} className="skeleton h-[108px] flex-1 !rounded-xl" />
+            const on = f.date === depart, cheap = f.price === low
+            const h = f.price ? 12 + ((f.price - low) / Math.max(1, high - low)) * 30 : 0
+            return (
+              <button key={f.date} type="button" disabled={f.price === null} onClick={() => onPick(f.date)} aria-pressed={on}
+                aria-label={`${formatDate(f.date, { weekday: "long", day: "numeric", month: "long" })}: ${f.price ? inr(f.price) : "sold out"}`}
+                className={`group flex h-[108px] min-w-0 flex-1 flex-col items-center justify-end gap-1 rounded-xl border px-0.5 pb-1.5 pt-1 transition-colors ${on ? "border-amber-glow bg-amber-glow/10" : "border-transparent hover:bg-raised/60"}`}>
+                <span className={`num text-[12px] font-bold ${cheap ? "text-clear" : on ? "text-accent" : "text-ink"}`}>{f.price ? `${(f.price / 1000).toFixed(1)}k` : "–"}</span>
+                <span className={`w-3 shrink-0 rounded-full ${on ? "bg-amber-glow" : cheap ? "bg-clear" : "bg-sky-signal/35 group-hover:bg-sky-signal/60"}`} style={{ height: h }} />
+                <span className="text-[11px] leading-tight text-muted">{formatDate(f.date, { weekday: "short" })}</span>
+                <span className="text-[12px] font-bold leading-none text-ink">{formatDate(f.date, { day: "numeric" })}</span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
 }
 
-function formatDisplay(date: Date): string {
-  return date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })
-}
-
-export default function SearchBox() {
+export default function SearchBox({ initial, onSearch, onRouteChange, onDateChange, fares }: {
+  initial?: Partial<SearchState>; onSearch?: () => void; onRouteChange?: (origin: string, destination: string) => void
+  onDateChange?: (depart: string) => void; fares?: boolean
+}) {
   const router = useRouter()
-  const searchParams = useSearchParams()
-
-  const [tripType, setTripType] = useState("roundtrip")
-  const [from, setFrom] = useState("DEL")
-  const [to, setTo] = useState("BLR")
-  const [passengers, setPassengers] = useState(1)
-  const [showCalendar, setShowCalendar] = useState(false)
-  const [months, setMonths] = useState(2)
-
-  // ✅ NEW — which picker dropdown (if any) is open
-  const [openPicker, setOpenPicker] = useState<"from" | "to" | null>(null)
-  const fromFieldRef = useRef<HTMLDivElement>(null)
-  const toFieldRef = useRef<HTMLDivElement>(null)
-
-  const [range, setRange] = useState<any>({
-    startDate: new Date(),
-    endDate: new Date(),
-    key: "selection",
-  })
-
-  // Responsive: show 1 month on small screens
-  useEffect(() => {
-    const update = () => setMonths(window.innerWidth < 680 ? 1 : 2)
-    update()
-    window.addEventListener("resize", update)
-    return () => window.removeEventListener("resize", update)
-  }, [])
-
-  // ✅ NEW — close whichever picker is open on an outside click
-  useEffect(() => {
-    if (!openPicker) return
-    const handleClick = (e: MouseEvent) => {
-      const ref = openPicker === "from" ? fromFieldRef : toFieldRef
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        setOpenPicker(null)
-      }
-    }
-    document.addEventListener("mousedown", handleClick)
-    return () => document.removeEventListener("mousedown", handleClick)
-  }, [openPicker])
+  const root = useRef<HTMLFormElement>(null)
+  const [s, setS] = useState<SearchState>(() => ({
+    origin: initial?.origin ?? "DEL", destination: initial?.destination ?? "BLR", depart: initial?.depart ?? dateIST(7),
+    ret: initial?.ret ?? null, pax: initial?.pax ?? 1, children: initial?.children ?? 0, infants: initial?.infants ?? 0,
+  }))
+  const [open, setOpen] = useState<Panel>(null)
+  const [pickReturn, setPickReturn] = useState(false)
 
   useEffect(() => {
-    const originParam = searchParams.get("origin")
-    const destParam = searchParams.get("destination")
-    const departParam = searchParams.get("depart")
-    const returnParam = searchParams.get("return")
-    const paxParam = searchParams.get("pax")
-    const modeParam = searchParams.get("mode")
+    if (!open) return
+    const away = (e: MouseEvent) => { if (!root.current?.contains(e.target as Node)) setOpen(null) }
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(null) }
+    document.addEventListener("mousedown", away)
+    document.addEventListener("keydown", esc)
+    return () => { document.removeEventListener("mousedown", away); document.removeEventListener("keydown", esc) }
+  }, [open])
 
-    if (originParam) setFrom(originParam)
-    if (destParam) setTo(destParam)
-    if (paxParam) setPassengers(Number(paxParam))
-    if (modeParam === "roundtrip") setTripType("roundtrip")
-    if (modeParam === "oneway") setTripType("oneway")
-
-    if (departParam) {
-      const parseLocalDate = (value: string) => {
-        const [y, m, d] = value.split("-").map(Number)
-        if (!y || !m || !d) return new Date(value)
-        return new Date(y, m - 1, d)
-      }
-      const start = parseLocalDate(departParam)
-      const end = returnParam ? parseLocalDate(returnParam) : start
-      setRange({ startDate: start, endDate: end, key: "selection" })
-    }
-  }, [searchParams])
-
-  const swap = () => {
-    setFrom(to)
-    setTo(from)
+  const route = (origin: string, destination: string) => { setS((v) => ({ ...v, origin, destination })); onRouteChange?.(origin, destination) }
+  const round = s.ret !== null
+  useEffect(() => { onDateChange?.(s.depart) }, [s.depart, onDateChange])
+  const pick = (date: string) => {
+    if (!round) { setS({ ...s, depart: date }); setOpen(null); return }
+    if (pickReturn && date >= s.depart) { setS({ ...s, ret: date }); setPickReturn(false); setOpen(null); return }
+    setS({ ...s, depart: date, ret: s.ret! < date ? addDays(date, 3) : s.ret })
+    setPickReturn(true)
   }
+  const submit = (e: React.FormEvent) => { e.preventDefault(); setOpen(null); onSearch?.(); router.push(searchUrl(s)) }
 
-  const selectAirport = (field: "from" | "to", code: string) => {
-    if (field === "from") setFrom(code)
-    else setTo(code)
-    setOpenPicker(null)
-  }
-
-  const search = () => {
-    let url = `/flights?origin=${from}&destination=${to}&depart=${toDateOnly(range.startDate)}&pax=${passengers}&mode=${tripType}`
-    if (tripType === "roundtrip") {
-      url += `&return=${toDateOnly(range.endDate)}`
-    }
-    router.push(url)
-  }
-
-  const days =
-    range.startDate && range.endDate
-      ? Math.max(0, Math.ceil((range.endDate.getTime() - range.startDate.getTime()) / (1000 * 60 * 60 * 24)))
-      : 0
-
-  const fromAirport = airportFor(from)
-  const toAirport = airportFor(to)
+  const cell = (id: Exclude<Panel, null>, label: string, icon: ReactNode, main: ReactNode, sub: ReactNode, onOpen?: () => void) => (
+    <button type="button" aria-expanded={open === id} onClick={() => { onOpen?.(); setOpen(open === id ? null : id) }}
+      className={`flex h-full min-h-[84px] w-full items-center gap-3.5 rounded-2xl border px-4 py-3 text-left transition-colors ${open === id ? "border-amber-glow bg-raised/60 ring-4 ring-amber-glow/15" : "border-line bg-canvas/50 hover:border-line-strong hover:bg-raised/40"}`}>
+      <span className="text-sky-signal [&_svg]:h-5 [&_svg]:w-5">{icon}</span>
+      <span className="min-w-0">
+        <span className="block text-[13px] font-semibold text-muted">{label}</span>
+        <span className="block truncate text-lg font-extrabold leading-snug text-white">{main}</span>
+        <span className="block truncate text-[13px] text-muted">{sub}</span>
+      </span>
+    </button>
+  )
+  const pop = "dropdown-animate-in pop absolute top-full z-40 mt-2 rounded-2xl p-3"
+  const a = cityOf(s.origin), b = cityOf(s.destination)
 
   return (
-    <>
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@700;800&display=swap');
-
-        /* ── Reset & tokens ────────────────────────────────────── */
-        /* Palette brought in line with the rest of Navigo — amber/gold as
-           the primary accent, cyan as secondary, a touch of blue only in
-           the shared pill-CTA gradient. The old indigo/violet theme here
-           was a completely different look from the navbar/checkout flow. */
-        .sb-root {
-          --gold-1: #FCD34D;
-          --gold-2: #FBBF24;
-          --gold-3: #F59E0B;
-          --cyan:   #22D3EE;
-          --blue:   #60A5FA;
-          --navy:   #060B14;
-          --glass:  rgba(255,255,255,0.05);
-          --border: rgba(255,255,255,0.10);
-          --text:   #F5F7FF;
-          --muted:  #94A3B8;
-          font-family: 'Manrope', 'Inter', system-ui, sans-serif;
-          position: relative;
-          /* ✅ FIX: .sb-card uses backdrop-filter, which creates its own
-             stacking context — so .sb-picker's z-index only ever competed
-             against siblings INSIDE the card. Against later page sections
-             (Popular Routes / Cheapest Dates, rendered after this
-             component in the DOM), the whole card was just painting in
-             normal document order with no z-index of its own, so a later
-             section always drew on top regardless of the dropdown's
-             z-index. Giving the root a z-index promotes the entire widget
-             — dropdown included — above whatever comes after it on the
-             page. Raised further (not just to something small like 5)
-             since some marketing sections stack their own decorative
-             layers with non-trivial z-index too. */
-          z-index: 50;
-        }
-
-        /* ── Outer card ────────────────────────────────────────── */
-        .sb-card {
-          background: linear-gradient(135deg,
-            rgba(212,175,55,0.10) 0%,
-            rgba(10,15,30,0.88) 40%,
-            rgba(34,211,238,0.07) 100%);
-          border: 1px solid var(--border);
-          border-radius: 24px;
-          padding: 28px 32px 32px;
-          backdrop-filter: blur(24px);
-          box-shadow:
-            0 0 0 1px rgba(212,175,55,0.12),
-            0 32px 64px rgba(0,0,0,0.6),
-            inset 0 1px 0 rgba(255,255,255,0.08);
-          position: relative;
-          overflow: visible;
-        }
-        /* signature top accent bar — same blue → gold pairing used across
-           the navbar and checkout flow, so this card reads as the same
-           product instead of a bare glass panel. */
-        .sb-card::before {
-          content: "";
-          position: absolute;
-          top: 0; left: 24px; right: 24px;
-          height: 2px;
-          border-radius: 2px;
-          background: linear-gradient(90deg, var(--blue), var(--gold-2), var(--gold-1));
-        }
-        /* hairline gold ticket border, echoing the boarding-pass edge used
-           on every other card in the app. */
-        .sb-card::after {
-          content: "";
-          position: absolute;
-          inset: 3px;
-          border: 1px solid rgba(212,175,55,0.10);
-          border-radius: 20px;
-          pointer-events: none;
-        }
-
-        /* ── Trip-type tabs ────────────────────────────────────── */
-        .sb-tabs {
-          display: flex;
-          gap: 4px;
-          background: rgba(0,0,0,0.3);
-          border-radius: 999px;
-          padding: 4px;
-          width: fit-content;
-        }
-        .sb-tab {
-          padding: 6px 18px;
-          border-radius: 999px;
-          font-size: 13px;
-          font-weight: 500;
-          color: var(--muted);
-          cursor: pointer;
-          transition: all 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
-          border: none;
-          background: transparent;
-          letter-spacing: 0.01em;
-          user-select: none;
-        }
-        .sb-tab:hover { color: var(--text); }
-        .sb-tab:active { transform: scale(0.96); }
-        .sb-tab.active {
-          background: linear-gradient(135deg, var(--gold-1), var(--gold-2), var(--gold-3));
-          color: var(--navy);
-          font-weight: 700;
-          box-shadow: 0 2px 12px rgba(251,191,36,0.4);
-        }
-
-        /* ── Passenger control ─────────────────────────────────── */
-        .sb-pax {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          background: rgba(0,0,0,0.35);
-          border: 1px solid var(--border);
-          border-radius: 12px;
-          padding: 6px 14px;
-          color: var(--text);
-          font-size: 14px;
-        }
-        .sb-pax-btn {
-          width: 24px;
-          height: 24px;
-          border-radius: 50%;
-          border: 1px solid var(--border);
-          background: rgba(255,255,255,0.08);
-          color: var(--text);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          cursor: pointer;
-          font-size: 16px;
-          line-height: 1;
-          transition: background 0.15s, transform 0.15s cubic-bezier(0.34, 1.56, 0.64, 1);
-          user-select: none;
-        }
-        .sb-pax-btn:hover { background: rgba(251,191,36,0.25); }
-        .sb-pax-btn:active { transform: scale(0.88); }
-        .sb-pax-label {
-          font-size: 11px;
-          color: var(--muted);
-          letter-spacing: 0.08em;
-          text-transform: uppercase;
-          margin-right: 6px;
-        }
-
-        /* ── Main row ──────────────────────────────────────────── */
-        .sb-row {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 12px;
-          align-items: stretch;
-          margin-top: 18px;
-        }
-
-        /* ── Input tiles ───────────────────────────────────────── */
-        .sb-field {
-          background: rgba(0,0,0,0.4);
-          border: 1px solid var(--border);
-          border-radius: 16px;
-          padding: 14px 18px;
-          transition: border-color 0.2s, box-shadow 0.2s, transform 0.18s ease;
-          cursor: pointer;
-          position: relative;
-        }
-        .sb-field:hover {
-          border-color: rgba(255,255,255,0.18);
-        }
-        .sb-field.is-open,
-        .sb-field:focus-within {
-          border-color: rgba(251,191,36,0.55);
-          box-shadow: 0 0 0 3px rgba(251,191,36,0.12);
-        }
-        .sb-label {
-          font-size: 10px;
-          letter-spacing: 0.12em;
-          text-transform: uppercase;
-          color: var(--muted);
-          margin-bottom: 4px;
-        }
-        .sb-iata {
-          background: transparent;
-          border: none;
-          outline: none;
-          font-size: 26px;
-          font-weight: 800;
-          font-family: 'Manrope', ui-sans-serif, system-ui, sans-serif;
-          color: var(--text);
-          width: 100%;
-          letter-spacing: 0.02em;
-        }
-        .sb-city {
-          font-size: 11px;
-          color: var(--muted);
-          margin-top: 2px;
-        }
-
-        /* ── Airport picker dropdown ───────────────────────────── */
-        @keyframes pickerSlideDown {
-          from { opacity: 0; transform: translateY(-6px) scale(0.98); }
-          to { opacity: 1; transform: translateY(0) scale(1); }
-        }
-        .sb-picker {
-          position: absolute;
-          top: calc(100% + 8px);
-          left: 0;
-          min-width: 260px;
-          max-height: 320px;
-          overflow-y: auto;
-          background: #0D1A2C;
-          border: 1px solid rgba(212,175,55,0.25);
-          border-radius: 14px;
-          box-shadow: 0 20px 50px rgba(0,0,0,0.6), 0 0 0 1px rgba(212,175,55,0.1);
-          padding: 6px;
-          z-index: 60;
-          cursor: default;
-          animation: pickerSlideDown 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-          transform-origin: top;
-        }
-        .sb-picker-option {
-          display: flex;
-          align-items: baseline;
-          gap: 10px;
-          padding: 10px 12px;
-          border-radius: 10px;
-          cursor: pointer;
-          transition: background 0.15s, transform 0.15s ease;
-        }
-        .sb-picker-option:hover {
-          background: rgba(251,191,36,0.1);
-          transform: translateX(2px);
-        }
-        .sb-picker-option:active {
-          transform: scale(0.98);
-        }
-        .sb-picker-option.is-selected { background: rgba(251,191,36,0.15); }
-        .sb-picker-code {
-          font-family: 'Manrope', ui-sans-serif, system-ui, sans-serif;
-          font-weight: 800;
-          font-size: 15px;
-          color: var(--gold-1);
-          min-width: 34px;
-        }
-        .sb-picker-text { display: flex; flex-direction: column; }
-        .sb-picker-city { font-size: 13px; font-weight: 600; color: var(--text); }
-        .sb-picker-name { font-size: 11px; color: var(--muted); }
-
-        /* ── Route group ───────────────────────────────────────── */
-        .sb-route {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          flex: 1;
-          min-width: 260px;
-        }
-        .sb-route .sb-field { flex: 1; }
-        .sb-swap {
-          width: 40px;
-          height: 40px;
-          border-radius: 50%;
-          border: 1px solid rgba(251,191,36,0.25);
-          background: rgba(251,191,36,0.06);
-          color: var(--gold-1);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          cursor: pointer;
-          font-size: 18px;
-          flex-shrink: 0;
-          transition: background 0.2s, border-color 0.2s, transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
-          align-self: center;
-          margin-top: 18px;
-          user-select: none;
-        }
-        .sb-swap:hover {
-          background: rgba(251,191,36,0.18);
-          border-color: rgba(251,191,36,0.45);
-          transform: rotate(180deg);
-        }
-        .sb-swap:active {
-          transform: rotate(180deg) scale(0.9);
-        }
-
-        /* ── Date tile ─────────────────────────────────────────── */
-        .sb-date {
-          min-width: 200px;
-          flex: 1;
-          background: rgba(0,0,0,0.4);
-          border: 1px solid var(--border);
-          border-radius: 16px;
-          padding: 14px 18px;
-          cursor: pointer;
-          transition: border-color 0.2s, box-shadow 0.2s, transform 0.18s ease;
-          user-select: none;
-        }
-        .sb-date:hover {
-          border-color: rgba(34,211,238,0.4);
-          box-shadow: 0 0 0 3px rgba(34,211,238,0.08);
-        }
-        .sb-date-val {
-          font-size: 16px;
-          font-weight: 700;
-          font-family: 'Manrope', ui-sans-serif, system-ui, sans-serif;
-          color: var(--text);
-          margin-top: 4px;
-          white-space: nowrap;
-        }
-        .sb-date-sub {
-          font-size: 11px;
-          color: var(--cyan);
-          margin-top: 3px;
-        }
-
-        /* ── Search button ─────────────────────────────────────── */
-        .sb-btn {
-          padding: 0 32px;
-          height: auto;
-          min-height: 72px;
-          border-radius: 20px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          font-size: 15px;
-          font-weight: 700;
-          letter-spacing: 0.02em;
-          cursor: pointer;
-          border: none;
-          background: linear-gradient(90deg, #38BDF8 0%, var(--blue) 30%, #D4AF37 70%, var(--gold-2) 100%);
-          color: var(--navy);
-          box-shadow:
-            0 8px 30px rgba(56,189,248,0.18),
-            0 8px 30px rgba(251,191,36,0.18);
-          transition: filter 0.2s, transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s;
-          white-space: nowrap;
-          align-self: stretch;
-          flex-shrink: 0;
-          user-select: none;
-        }
-        .sb-btn:hover {
-          filter: brightness(1.08);
-          transform: translateY(-2px) scale(1.01);
-          box-shadow:
-            0 12px 36px rgba(56,189,248,0.28),
-            0 12px 36px rgba(251,191,36,0.28);
-        }
-        .sb-btn:active {
-          transform: translateY(1px) scale(0.98);
-          filter: brightness(0.96);
-        }
-
-        /* ── Calendar portal ───────────────────────────────────── */
-        @keyframes calOverlayFade {
-          from { opacity: 0; }
-          to { opacity: 1; }
-        }
-        @keyframes calContentZoom {
-          from { opacity: 0; transform: scale(0.95) translateY(10px); }
-          to { opacity: 1; transform: scale(1) translateY(0); }
-        }
-        .sb-cal-overlay {
-          position: fixed;
-          inset: 0;
-          z-index: 9999;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          background: rgba(5,8,20,0.72);
-          backdrop-filter: blur(8px);
-          padding: 16px;
-          animation: calOverlayFade 200ms ease-out forwards;
-        }
-        .sb-cal-wrap {
-          background: #0D1A2C;
-          border: 1px solid rgba(212,175,55,0.25);
-          border-radius: 20px;
-          overflow: hidden;
-          box-shadow:
-            0 0 0 1px rgba(212,175,55,0.12),
-            0 40px 80px rgba(0,0,0,0.8);
-          max-width: calc(100vw - 32px);
-          max-height: calc(100vh - 32px);
-          overflow-y: auto;
-          animation: calContentZoom 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        }
-        /* Style the DateRange calendar to match dark theme */
-        .sb-cal-wrap .rdrCalendarWrapper,
-        .sb-cal-wrap .rdrDateRangeWrapper {
-          background: transparent !important;
-          color: #F5F7FF;
-        }
-        .sb-cal-wrap .rdrMonth { width: 290px; }
-        .sb-cal-wrap .rdrMonthAndYearPickers select,
-        .sb-cal-wrap .rdrMonthAndYearWrapper {
-          background: transparent;
-          color: #F5F7FF;
-        }
-        .sb-cal-wrap .rdrDayNumber span { color: #F5F7FF; }
-        .sb-cal-wrap .rdrDayPassive .rdrDayNumber span { color: #3a4060; }
-        .sb-cal-wrap .rdrDayToday .rdrDayNumber span:after { background: #F59E0B; }
-        .sb-cal-wrap .rdrStartEdge,
-        .sb-cal-wrap .rdrEndEdge { background: #F59E0B; border-radius: 50%; }
-        .sb-cal-wrap .rdrInRange { background: rgba(251,191,36,0.18); }
-        .sb-cal-wrap .rdrDay:not(.rdrDayPassive) .rdrInRange ~ .rdrDayNumber span { color: #F5F7FF; }
-        .sb-cal-wrap .rdrMonthAndYearPickers select { color: #F5F7FF; }
-        .sb-cal-wrap .rdrNextPrevButton { background: rgba(255,255,255,0.06); border-radius: 8px; }
-        .sb-cal-wrap .rdrNextPrevButton:hover { background: rgba(251,191,36,0.25); }
-        .sb-cal-wrap .rdrPprevButton i { border-right-color: #F5F7FF; }
-        .sb-cal-wrap .rdrNextButton i { border-left-color: #F5F7FF; }
-        .sb-cal-wrap .rdrWeekDay { color: #94A3B8; }
-        .sb-cal-wrap .rdrMonthPicker select,
-        .sb-cal-wrap .rdrYearPicker select {
-          background: rgba(0,0,0,0.4);
-          border: 1px solid rgba(255,255,255,0.1);
-          border-radius: 8px;
-          padding: 4px 8px;
-          color: #F5F7FF;
-        }
-        /* Calendar close + done bar */
-        .sb-cal-footer {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          padding: 14px 20px;
-          border-top: 1px solid rgba(255,255,255,0.08);
-          background: rgba(0,0,0,0.3);
-        }
-        .sb-cal-info {
-          font-size: 13px;
-          color: #94A3B8;
-        }
-        .sb-cal-done {
-          padding: 8px 24px;
-          border-radius: 999px;
-          background: linear-gradient(90deg, var(--blue), var(--gold-2));
-          color: var(--navy);
-          font-weight: 700;
-          font-size: 14px;
-          border: none;
-          cursor: pointer;
-          transition: filter 0.2s;
-        }
-        .sb-cal-done:hover { filter: brightness(1.08); }
-
-        /* ── Responsive ────────────────────────────────────────── */
-        @media (max-width: 640px) {
-          .sb-card { padding: 20px 16px 24px; }
-          .sb-row { flex-direction: column; }
-          .sb-btn { min-height: 56px; padding: 0 20px; width: 100%; }
-          .sb-iata { font-size: 22px; }
-          .sb-date-val { font-size: 14px; }
-          .sb-cal-wrap .rdrMonth { width: 100%; }
-        }
-      `}</style>
-
-      <div className="sb-root">
-        <div className="sb-card">
-
-          {/* ── Top bar ── */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px" }}>
-
-            <div className="sb-tabs">
-              {[
-                { key: "roundtrip", label: "Round Trip" },
-                { key: "oneway",    label: "One Way"    },
-                { key: "multi",     label: "Multi-City" },
-              ].map((t) => (
-                <button
-                  key={t.key}
-                  className={`sb-tab${tripType === t.key ? " active" : ""}`}
-                  onClick={() => setTripType(t.key)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-              <span style={{ fontSize: "12px", color: "var(--muted)", letterSpacing: "0.06em" }}>ECONOMY</span>
-              <div className="sb-pax">
-                <span className="sb-pax-label">PAX</span>
-                <button className="sb-pax-btn" onClick={() => setPassengers(Math.max(1, passengers - 1))}>−</button>
-                <span style={{ fontWeight: 700, minWidth: "18px", textAlign: "center" }}>{passengers}</span>
-                <button className="sb-pax-btn" onClick={() => setPassengers(Math.min(10, passengers + 1))}>+</button>
-              </div>
-            </div>
-          </div>
-
-          {/* ── Main row ── */}
-          <div className="sb-row">
-
-            {/* Route */}
-            <div className="sb-route">
-              <div
-                className={`sb-field${openPicker === "from" ? " is-open" : ""}`}
-                ref={fromFieldRef}
-                onClick={() => setOpenPicker(openPicker === "from" ? null : "from")}
-              >
-                <div className="sb-label">From</div>
-                <div className="sb-iata">{from}</div>
-                <div className="sb-city">{fromAirport ? fromAirport.name : "—"}</div>
-
-                {openPicker === "from" && (
-                  <div className="sb-picker" onClick={(e) => e.stopPropagation()}>
-                    {AIRPORTS.map((a) => (
-                      <div
-                        key={a.code}
-                        className={`sb-picker-option${a.code === from ? " is-selected" : ""}`}
-                        onClick={() => selectAirport("from", a.code)}
-                      >
-                        <span className="sb-picker-code">{a.code}</span>
-                        <span className="sb-picker-text">
-                          <span className="sb-picker-city">{a.city}</span>
-                          <span className="sb-picker-name">{a.name}</span>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <button className="sb-swap" onClick={swap} aria-label="Swap airports">⇄</button>
-
-              <div
-                className={`sb-field${openPicker === "to" ? " is-open" : ""}`}
-                ref={toFieldRef}
-                onClick={() => setOpenPicker(openPicker === "to" ? null : "to")}
-              >
-                <div className="sb-label">To</div>
-                <div className="sb-iata">{to}</div>
-                <div className="sb-city">{toAirport ? toAirport.name : "—"}</div>
-
-                {openPicker === "to" && (
-                  <div className="sb-picker" onClick={(e) => e.stopPropagation()}>
-                    {AIRPORTS.map((a) => (
-                      <div
-                        key={a.code}
-                        className={`sb-picker-option${a.code === to ? " is-selected" : ""}`}
-                        onClick={() => selectAirport("to", a.code)}
-                      >
-                        <span className="sb-picker-code">{a.code}</span>
-                        <span className="sb-picker-text">
-                          <span className="sb-picker-city">{a.city}</span>
-                          <span className="sb-picker-name">{a.name}</span>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Dates */}
-            <div
-              className="sb-date"
-              onClick={() => setShowCalendar(true)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => e.key === "Enter" && setShowCalendar(true)}
-            >
-              <div className="sb-label">{tripType === "oneway" ? "Depart" : "Depart — Return"}</div>
-              <div className="sb-date-val">
-                {formatDisplay(range.startDate)}
-                {tripType !== "oneway" && <span style={{ color: "var(--muted)", fontWeight: 400 }}> → </span>}
-                {tripType !== "oneway" && formatDisplay(range.endDate)}
-              </div>
-              {tripType !== "oneway" && (
-                <div className="sb-date-sub">
-                  {days === 0 ? "Same day return" : `${days} night${days !== 1 ? "s" : ""}`}
-                </div>
-              )}
-            </div>
-
-            {/* Search */}
-            <button className="sb-btn" onClick={search}>
-              Search Flights →
-            </button>
-          </div>
-        </div>
-
-        {/* ── Calendar portal — fixed + centered, never out of bounds ── */}
-        {showCalendar && (
-          <div
-            className="sb-cal-overlay"
-            onClick={() => setShowCalendar(false)}
-          >
-            <div
-              className="sb-cal-wrap"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <DateRange
-                ranges={[range]}
-                onChange={(item: any) => setRange(item.selection)}
-                moveRangeOnFirstSelection={false}
-                months={months}
-                direction={months === 1 ? "vertical" : "horizontal"}
-                minDate={new Date()}
-                rangeColors={["#F59E0B"]}
-              />
-              <div className="sb-cal-footer">
-                <span className="sb-cal-info">
-                  {tripType !== "oneway" && days > 0
-                    ? `${days} night${days !== 1 ? "s" : ""} selected`
-                    : "Select your travel dates"}
-                </span>
-                <button className="sb-cal-done" onClick={() => setShowCalendar(false)}>
-                  Done
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+    <form ref={root} onSubmit={submit} className="relative rounded-[26px] border border-line bg-surface/95 p-3 shadow-[var(--pop-shadow)] backdrop-blur-xl sm:p-4">
+      <div role="radiogroup" aria-label="Trip type" className="mb-3 inline-flex rounded-control bg-canvas/70 p-1">
+        {[["One way", false], ["Return", true]].map(([label, r]) => (
+          <button key={String(label)} type="button" role="radio" aria-checked={round === r} onClick={() => setS({ ...s, ret: r ? s.ret ?? addDays(s.depart, 4) : null })}
+            className={`min-h-9 rounded-[9px] px-4 text-sm font-bold transition-colors ${round === r ? "bg-raised text-white" : "text-muted hover:text-white"}`}>{label as string}</button>
+        ))}
       </div>
-    </>
+      <div className="grid gap-2.5 lg:grid-cols-[1fr_1fr_1.15fr_0.8fr_auto]">
+        <div className="relative">
+          {cell("from", "From", <PlaneTakeoff />, a?.city, <><span className="font-board font-semibold">{s.origin}</span> {a?.name}</>)}
+          {open === "from" && <div className={`${pop} left-0 w-full min-w-[300px]`}><AirportList value={s.origin} exclude={s.destination} onPick={(c) => { route(c, s.destination); setOpen(null) }} /></div>}
+          <button type="button" aria-label="Swap origin and destination" onClick={() => route(s.destination, s.origin)}
+            className="group absolute -bottom-[25px] right-5 z-10 grid h-11 w-11 place-items-center rounded-full border border-line-strong bg-surface text-accent shadow-[var(--panel-shadow)] transition-[transform,border-color] duration-300 hover:border-amber-glow active:scale-90 lg:-right-[27px] lg:bottom-auto lg:top-1/2 lg:-translate-y-1/2">
+            <ArrowLeftRight className="h-[18px] w-[18px] rotate-90 transition-transform duration-500 [transition-timing-function:var(--ease-spring)] group-hover:rotate-[270deg] lg:rotate-0 lg:group-hover:rotate-180" />
+          </button>
+        </div>
+        <div className="relative lg:[&>button]:pl-8">
+          {cell("to", "To", <PlaneLanding />, b?.city, <><span className="font-board font-semibold">{s.destination}</span> {b?.name}</>)}
+          {open === "to" && <div className={`${pop} left-0 w-full min-w-[300px]`}><AirportList value={s.destination} exclude={s.origin} onPick={(c) => { route(s.origin, c); setOpen(null) }} /></div>}
+        </div>
+        <div>
+          {cell("dates", round ? "Depart and return" : "Depart", <CalendarDays />,
+            <>{formatDate(s.depart, { day: "numeric", month: "short" })}{round && <> – {formatDate(s.ret, { day: "numeric", month: "short" })}</>}</>,
+            formatDate(s.depart, { weekday: "long" }) + (round ? ` to ${formatDate(s.ret, { weekday: "long" })}` : ""), () => setPickReturn(false))}
+          {open === "dates" && (
+            <div className={`${pop} inset-x-0 p-5 lg:left-auto lg:w-[720px]`}>
+              {round && <p className="mb-3 text-sm font-semibold text-accent">{pickReturn ? "Now choose your return date" : "Choose your departure date"}</p>}
+              <FareCalendar origin={s.origin} destination={s.destination} range={round} depart={s.depart} ret={s.ret} onPick={pick} />
+            </div>
+          )}
+        </div>
+        <div className="relative">
+          {cell("pax", "Travellers", <Users />, travellersLabel(s.pax, s.children, s.infants), "Pick cabin with your seat")}
+          {open === "pax" && (() => {
+            const children = s.children ?? 0, infants = s.infants ?? 0, adults = s.pax - children
+            // Up to 9 seats; children are seated travellers too; one infant per adult, on their lap.
+            const rows: [string, string, number, () => void, () => void, boolean, boolean][] = [
+              ["Adults", "12 and over", adults, () => setS({ ...s, pax: s.pax - 1, infants: Math.min(infants, adults - 1) }), () => setS({ ...s, pax: s.pax + 1 }), adults <= 1, s.pax >= 9],
+              ["Children", "2 to 11, own seat", children, () => setS({ ...s, pax: s.pax - 1, children: children - 1 }), () => setS({ ...s, pax: s.pax + 1, children: children + 1 }), children <= 0, s.pax >= 9],
+              ["Infants", "Under 2, on a lap", infants, () => setS({ ...s, infants: infants - 1 }), () => setS({ ...s, infants: infants + 1 }), infants <= 0, infants >= adults],
+            ]
+            return (
+              <div className={`${pop} right-0 w-full min-w-[280px] space-y-3 !p-4`}>
+                {rows.map(([label, note, n, less, more, noLess, noMore]) => (
+                  <div key={label} className="flex items-center justify-between gap-4">
+                    <span><span className="block font-bold text-ink">{label}</span><span className="text-[12px] text-muted">{note}</span></span>
+                    <span className="flex items-center gap-3">
+                      <button type="button" aria-label={`Fewer ${label.toLowerCase()}`} disabled={noLess} onClick={less} className="btn btn-quiet !px-3"><Minus /></button>
+                      <span aria-live="polite" className="num w-5 text-center text-lg font-extrabold">{n}</span>
+                      <button type="button" aria-label={`More ${label.toLowerCase()}`} disabled={noMore} onClick={more} className="btn btn-quiet !px-3"><Plus /></button>
+                    </span>
+                  </div>
+                ))}
+                {infants >= adults && <p className="text-[12px] text-muted">One infant per adult.</p>}
+              </div>
+            )
+          })()}
+        </div>
+        <button type="submit" className="pill-cta flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl px-8 text-base lg:min-h-[84px]"><Search className="h-5 w-5" /> Search flights</button>
+      </div>
+      {fares && <InlineFares origin={s.origin} destination={s.destination} depart={s.depart} onPick={(d) => setS((v) => ({ ...v, depart: d, ret: v.ret && v.ret < d ? addDays(d, 3) : v.ret }))} />}
+    </form>
   )
 }

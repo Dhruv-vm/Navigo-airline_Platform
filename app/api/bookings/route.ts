@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
+import { liveFare } from "@/lib/inventory"
+import { db, queryOne } from "@/lib/db"
+import { INFANT_FARE, deriveFlightNumber } from "@/lib/flight-utils"
 import { getUserFromRequest } from "@/lib/auth"
+
+// Rows from lib/db's query builder are untyped JSON; this route only reads named columns from them.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Row = any
 
 // POST /api/bookings
 //
@@ -10,26 +16,6 @@ import { getUserFromRequest } from "@/lib/auth"
 // actually owns, so one user can never edit or overwrite another user's
 // draft by guessing a bookingId.
 //
-// ✅ FIX (passengers/response): this route used to insert `passengerRows`
-// and then just discard them — the response was only `{ bookingId }`. The
-// Passengers page reads the response as `data.passengers` and stores it in
-// sessionStorage under `savedPassengers`, which the Payment page later uses
-// to generate one boarding pass per passenger. Now selects the inserted
-// rows back and includes them in the response.
-//
-// ✅ FIX (stale bookingId crash): when the client sends a `bookingId` for a
-// booking that's no longer `status = 'draft'` (e.g. it was already paid and
-// confirmed in an earlier session, and a stale id is still sitting in
-// sessionStorage), the update below matches zero rows, and the code
-// correctly decides to create a fresh booking instead — resetting
-// `bookingId` to `undefined`. But the passenger-delete step right after it
-// used to run unconditionally with that now-`undefined` id, which
-// Supabase-js serializes as the literal string "undefined", which Postgres
-// then rejects with "invalid input syntax for type uuid: undefined" — a
-// 500 before the "create a new booking" branch was ever reached. The
-// delete now only runs when the update actually succeeded against a real,
-// existing booking.
-
 type PassengerPayload = {
   type: string
   age?: number
@@ -73,38 +59,84 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Missing required booking fields" }, { status: 400 })
     }
 
-    let validDepartInstanceId = body.departFlightInstanceId
-    const { data: checkInst } = await supabase
-      .from("flight_instances")
-      .select("id")
-      .eq("id", validDepartInstanceId)
-      .maybeSingle()
+    const instanceIds = [body.departFlightInstanceId, body.returnFlightInstanceId].filter(Boolean) as string[]
+    const { data: found } = await db.from("flight_instances").select("id, status").in("id", instanceIds)
+    if (!found || found.length !== new Set(instanceIds).size || found.some((i: { status: string }) => i.status === "CANCELLED")) {
+      return NextResponse.json({ error: "This flight is no longer available. Please search again." }, { status: 409 })
+    }
 
-    if (!checkInst) {
-      // Find latest valid flight instance as fallback to prevent foreign key error
-      const { data: anyInst } = await supabase
-        .from("flight_instances")
-        .select("id")
-        .order("travel_date", { ascending: false })
-        .limit(1)
-        .maybeSingle()
-      if (anyInst) {
-        validDepartInstanceId = anyInst.id
+    // Traveller types: adults (12+) and children (2-11) take a seat and pay the fare; infants (under 2) sit on
+    // an adult's lap for INFANT_FARE per flight. Ages are checked against the date of the last flight.
+    if (body.passengers.length > 9 + 9) return NextResponse.json({ error: "Book up to 9 seats at a time." }, { status: 400 })
+    const { data: dates } = await db.from("flight_instances").select("travel_date").in("id", instanceIds)
+    const lastDay = String((dates ?? []).map((d: { travel_date: string }) => String(d.travel_date).slice(0, 10)).sort().pop() ?? "")
+    const ageOn = (dob: string) => {
+      const b = new Date(`${String(dob).slice(0, 10)}T00:00:00Z`), t = new Date(`${lastDay}T00:00:00Z`)
+      if (isNaN(+b) || isNaN(+t)) return -1
+      return t.getUTCFullYear() - b.getUTCFullYear() - (t.getUTCMonth() < b.getUTCMonth() || (t.getUTCMonth() === b.getUTCMonth() && t.getUTCDate() < b.getUTCDate()) ? 1 : 0)
+    }
+    for (const p of body.passengers) {
+      p.type = ["adult", "child", "infant"].includes(p.type) ? p.type : "adult"
+      const age = ageOn(p.dob)
+      const name = `${p.firstName ?? ""}`.trim() || "A traveller"
+      if (age < 0) return NextResponse.json({ error: `${name}'s date of birth is missing.` }, { status: 400 })
+      if (p.type === "adult" && age < 12) return NextResponse.json({ error: `${name} is under 12 on the day of travel. Book them as a child or infant.` }, { status: 400 })
+      if (p.type === "child" && (age < 2 || age > 11)) return NextResponse.json({ error: `${name} must be 2 to 11 on the day of travel to fly as a child.` }, { status: 400 })
+      if (p.type === "infant" && age >= 2) return NextResponse.json({ error: `${name} is 2 or older on the day of travel and needs their own seat.` }, { status: 400 })
+    }
+    const adults = body.passengers.filter((p) => p.type === "adult").length
+    const infants = body.passengers.filter((p) => p.type === "infant").length
+    if (!adults) return NextResponse.json({ error: "Every booking needs at least one adult (12 or over)." }, { status: 400 })
+    if (infants > adults) return NextResponse.json({ error: "Each infant needs an adult to sit with. Add an adult or remove an infant." }, { status: 400 })
+    if (body.passengers.length - infants > 9) return NextResponse.json({ error: "Book up to 9 seats at a time." }, { status: 400 })
+
+    // The fare is always worked out here from live demand and dates. The price the browser shows is only
+    // checked against it: if the fare moved since search, the traveller is told before anything is saved.
+    const pax = body.passengers.length - infants
+    const infantBase = INFANT_FARE * instanceIds.length * infants
+    // Fare lock: a draft for the same flights that's still inside its 15-minute hold keeps the fare it was quoted.
+    let locked: { base: number; taxes: number } | null = null
+    if (body.bookingId) {
+      const d = await queryOne<{ base_fare: number; taxes_and_fees: number; passenger_count: number; infants: number; depart_flight_instance_id: string; return_flight_instance_id: string | null; hold_expires_at: string | null; updated_at: string }>(
+        `select base_fare, taxes_and_fees, passenger_count, depart_flight_instance_id, return_flight_instance_id, hold_expires_at, updated_at,
+           (select count(*)::int from booking_passengers p where p.booking_id = bookings.id and p.passenger_type = 'infant') infants
+         from bookings where id = $1 and user_id = $2 and status = 'draft'`, [body.bookingId, user.userId])
+      const fresh = d && (d.hold_expires_at ? Date.parse(d.hold_expires_at) > Date.now() : Date.now() - Date.parse(d.updated_at) < 15 * 60_000)
+      if (d && fresh && d.depart_flight_instance_id === body.departFlightInstanceId && (d.return_flight_instance_id ?? null) === (body.returnFlightInstanceId || null) && Number(d.passenger_count) > 0) {
+        // Per seated traveller; infants' flat fares are added back below.
+        const seated = Math.max(1, Number(d.passenger_count) - Number(d.infants || 0))
+        const legs = d.return_flight_instance_id ? 2 : 1
+        locked = { base: (Number(d.base_fare) - INFANT_FARE * legs * Number(d.infants || 0)) / seated, taxes: Number(d.taxes_and_fees) / seated }
       }
+    }
+    const fares: Record<string, { final_price: number; tax_amount: number; fee_amount: number }> = {}
+    if (!locked) for (const id of instanceIds) {
+      const f = await liveFare(id)
+      if (!f) return NextResponse.json({ error: "This flight is no longer available. Please search again." }, { status: 409 })
+      fares[id] = f
+    }
+    const serverBase = (locked ? Math.round(locked.base * pax) : Object.values(fares).reduce((n, f) => n + f.final_price, 0) * pax) + infantBase
+    const serverTaxes = locked ? Math.round(locked.taxes * pax) : Object.values(fares).reduce((n, f) => n + f.tax_amount + f.fee_amount, 0) * pax
+    const serverTotal = serverBase + serverTaxes
+    if (Math.abs(serverTotal - Number(body.totalPrice || 0)) > 1) {
+      return NextResponse.json({
+        error: `The fare just changed to ₹${serverTotal.toLocaleString("en-IN")} for ${pax} ${pax === 1 ? "traveller" : "travellers"}. Check the new total and continue.`,
+        conflict: { fares, total: serverTotal },
+      }, { status: 409 })
     }
 
     const primaryContact = body.passengers.find((p) => p.isPrimaryContact)
 
     const bookingRow = {
       user_id: user.userId, // ✅ booking is now always linked to the logged-in user
-      depart_flight_instance_id: validDepartInstanceId,
+      depart_flight_instance_id: body.departFlightInstanceId,
       return_flight_instance_id: body.returnFlightInstanceId || null,
       passenger_count: body.passengers.length,
-      base_fare: body.baseFare,
-      taxes_and_fees: body.taxesAndFees,
-      seat_selection_price: body.seatSelectionPrice,
-      meals_price: body.mealsPrice,
-      total_price: body.totalPrice,
+      base_fare: serverBase,
+      taxes_and_fees: serverTaxes,
+      seat_selection_price: 0, // seats are priced by the seats API when they're held
+      meals_price: 0,
+      total_price: serverTotal,
       status: "draft" as const,
       contact_email: primaryContact?.email || null,
       contact_mobile: primaryContact?.mobile || null,
@@ -114,7 +146,7 @@ export async function POST(req: Request) {
 
     if (bookingId) {
       // ✅ scoped to user_id — a user can only ever update their own draft
-      const { error: updateError, data: updated } = await supabase
+      const { error: updateError, data: updated } = await db
         .from("bookings")
         .update(bookingRow)
         .eq("id", bookingId)
@@ -133,7 +165,7 @@ export async function POST(req: Request) {
         )
         bookingId = undefined
       } else {
-        const { error: deleteError } = await supabase
+        const { error: deleteError } = await db
           .from("booking_passengers")
           .delete()
           .eq("booking_id", bookingId)
@@ -146,7 +178,7 @@ export async function POST(req: Request) {
     }
 
     if (!bookingId) {
-      const { data: inserted, error: insertError } = await supabase
+      const { data: inserted, error: insertError } = await db
         .from("bookings")
         .insert(bookingRow)
         .select("id")
@@ -179,33 +211,13 @@ export async function POST(req: Request) {
       is_primary_contact: p.isPrimaryContact,
     }))
 
-    let { data: insertedPassengers, error: passengerError } = await supabase
+    const { data: insertedPassengers, error: passengerError } = await db
       .from("booking_passengers")
       .insert(passengerRows)
       .select("id, passenger_index, passenger_type, title, first_name, middle_name, last_name, date_of_birth, gender, nationality, frequent_flyer, is_primary_contact")
 
     if (passengerError) {
-      console.warn("PASSENGER INSERT WITH FULL SCHEMA FAILED, RETRYING WITH CORE COLUMNS:", passengerError.message)
-      // Resilient fallback with only core columns in case optional columns don't exist in Supabase
-      const coreRows = body.passengers.map((p, index) => ({
-        booking_id: bookingId,
-        passenger_index: index,
-        title: p.title,
-        first_name: p.firstName,
-        last_name: p.lastName,
-        email: p.email || null,
-        mobile: p.mobile || null,
-        is_primary_contact: p.isPrimaryContact,
-      }))
-      const { data: fallbackPax, error: retryErr } = await supabase
-        .from("booking_passengers")
-        .insert(coreRows)
-        .select()
-      if (retryErr) {
-        console.error("PASSENGER INSERT RETRY ERROR:", retryErr)
-        return NextResponse.json({ error: "Failed to save passenger details" }, { status: 500 })
-      }
-      insertedPassengers = fallbackPax
+      return NextResponse.json({ error: "Failed to save passenger details" }, { status: 500 })
     }
 
     // ✅ Optionally save/update this user's passenger book for next time.
@@ -225,7 +237,7 @@ export async function POST(req: Request) {
         updated_at: new Date().toISOString(),
       }))
 
-      const { error: savedError } = await supabase
+      const { error: savedError } = await db
         .from("saved_passengers")
         .upsert(savedRows, { onConflict: "user_id,first_name,last_name,date_of_birth" })
 
@@ -235,10 +247,8 @@ export async function POST(req: Request) {
       }
     }
 
-    // Keep insertion order stable (passenger_index) regardless of what
-    // order Supabase happens to return rows in.
     const orderedPassengers = (insertedPassengers || []).sort(
-      (a, b) => (a.passenger_index ?? 0) - (b.passenger_index ?? 0)
+      (a: { passenger_index: number }, b: { passenger_index: number }) => (a.passenger_index ?? 0) - (b.passenger_index ?? 0)
     )
 
     return NextResponse.json({ bookingId, passengers: orderedPassengers })
@@ -251,24 +261,11 @@ export async function POST(req: Request) {
 // ---------------------------------------------------------------------------
 // GET /api/bookings
 //
-// ⚠️ Best-effort scaffold — the foreign-key constraint names used below
-// (`bookings_depart_flight_instance_id_fkey`, `bookings_return_flight_instance_id_fkey`)
-// and the `booking_seats` column names are inferred from Postgres/Supabase
-// convention, not confirmed against your actual schema. If this 500s with
-// a "could not find relationship" or "column does not exist" error, paste
-// that error (or the real constraint/column names) and I'll correct the
-// query precisely instead of guessing again.
-//
 // Returns each of the user's bookings with EVERY leg (departure, and
 // return if it's a round trip) and EVERY passenger, plus each passenger's
 // per-leg seat. This is what the dashboard needs to build leg/passenger
 // tabs instead of a single flattened row.
 //
-// Deliberately NOT included here (neither is stored on the booking):
-//   - gate       → fetched client-side from /api/flights/gate, same as
-//                  the payment page already does
-//   - flightNumber → derived client-side via deriveFlightNumber() from
-//                  bookingUtils.ts, same as the payment page already does
 // ---------------------------------------------------------------------------
 export async function GET(req: Request) {
   try {
@@ -278,7 +275,7 @@ export async function GET(req: Request) {
     }
 
     // 1. Fetch user bookings + child rows strictly isolated by user_id
-    const { data: rawBookings, error: bErr } = await supabase
+    const { data: rawBookings, error: bErr } = await db
       .from("bookings")
       .select("*, booking_passengers(*), booking_seats(*)")
       .eq("user_id", user.userId)
@@ -293,25 +290,25 @@ export async function GET(req: Request) {
     const instanceIds = Array.from(
       new Set(
         (rawBookings || [])
-          .flatMap((b) => [b.depart_flight_instance_id, b.return_flight_instance_id])
+          .flatMap((b: Row) => [b.depart_flight_instance_id, b.return_flight_instance_id])
           .filter(Boolean)
       )
     )
 
-    let instanceMap = new Map<string, any>()
+    let instanceMap = new Map<string, Row>()
     if (instanceIds.length > 0) {
-      const { data: instances, error: instErr } = await supabase
+      const { data: instances, error: instErr } = await db
         .from("flight_instances")
         .select("*, flights(*)")
         .in("id", instanceIds)
 
       if (!instErr && instances) {
-        instanceMap = new Map(instances.map((i) => [i.id, i]))
+        instanceMap = new Map(instances.map((i: Row) => [i.id, i]))
       }
     }
 
     // 3. Map into clean frontend Booking objects
-    const bookings = (rawBookings || []).map((b: any) => {
+    const bookings = (rawBookings || []).map((b: Row) => {
       const depInst = instanceMap.get(b.depart_flight_instance_id)
       const depFlight = depInst?.flights
       const retInst = b.return_flight_instance_id ? instanceMap.get(b.return_flight_instance_id) : null
@@ -323,48 +320,51 @@ export async function GET(req: Request) {
           legLabel: isRoundTrip ? "Departure" : null,
           flightInstanceId: depInst.id,
           airline: depFlight?.airline || "Navigo Airlines",
+          flightNumber: depFlight?.flight_number || deriveFlightNumber(depFlight?.airline, depInst.flight_id),
           origin: depFlight?.origin || "DEL",
           destination: depFlight?.destination || "BLR",
           travelDate: depInst.travel_date,
           departureTime: depFlight?.departure_time || undefined,
           arrivalTime: depFlight?.arrival_time || undefined,
           aircraft: depFlight?.aircraft || undefined,
-          gate: depInst.gate || "G4",
+          gate: depInst.gate || "TBA",
           operationalStatus: depInst.status || "SCHEDULED",
         },
         retInst && {
           legLabel: "Return",
           flightInstanceId: retInst.id,
           airline: retFlight?.airline || "Navigo Airlines",
+          flightNumber: retFlight?.flight_number || deriveFlightNumber(retFlight?.airline, retInst.flight_id),
           origin: retFlight?.origin || "BLR",
           destination: retFlight?.destination || "DEL",
           travelDate: retInst.travel_date,
           departureTime: retFlight?.departure_time || undefined,
           arrivalTime: retFlight?.arrival_time || undefined,
           aircraft: retFlight?.aircraft || undefined,
-          gate: retInst.gate || "G4",
+          gate: retInst.gate || "TBA",
           operationalStatus: retInst.status || "SCHEDULED",
         },
       ].filter(Boolean)
 
       const passengers = (b.booking_passengers || [])
         .slice()
-        .sort((a: any, bb: any) => (a.is_primary_contact === bb.is_primary_contact ? 0 : a.is_primary_contact ? -1 : 1))
-        .map((p: any) => ({
+        .sort((a: Row, bb: Row) => (a.is_primary_contact === bb.is_primary_contact ? 0 : a.is_primary_contact ? -1 : 1))
+        .map((p: Row) => ({
           id: p.id,
           name: `${p.title ? p.title + " " : ""}${p.first_name || ""} ${p.last_name || ""}`.trim() || "Traveler",
           type: p.passenger_type || "adult",
           isPrimary: !!p.is_primary_contact,
         }))
 
-      const seats = (b.booking_seats || []).map((s: any) => ({
+      const seats = (b.booking_seats || []).map((s: Row) => ({
         flightInstanceId: s.flight_instance_id,
         passengerId: s.passenger_id,
         seatNumber: s.seat_number,
+        cabinClass: s.cabin_class,
       }))
 
       // earliest leg date drives upcoming/past classification on the dashboard
-      const earliestTravelDate = legs.reduce((min: string | null, leg: any) => {
+      const earliestTravelDate = legs.reduce((min: string | null, leg: Row) => {
         if (!leg?.travelDate) return min
         return !min || leg.travelDate < min ? leg.travelDate : min
       }, null as string | null) || depInst?.travel_date || b.created_at?.split("T")[0]

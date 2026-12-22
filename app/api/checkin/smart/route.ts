@@ -1,158 +1,51 @@
 import { NextResponse } from "next/server"
-import { supabase } from "@/lib/supabase"
+import { queryOne } from "@/lib/db"
 import { getUserFromRequest } from "@/lib/auth"
-import { generateSignedQRToken } from "@/lib/qr-security"
-import { saveSmartCheckIn, getBiometricProfile, saveBiometricProfile } from "@/lib/biometrics"
-import { deriveFlightNumber } from "@/app/checkout/payment/bookingUtils"
+import { getProfileDescriptor, saveBiometricProfile } from "@/lib/biometrics"
+import { CheckInError, issuePass } from "@/lib/checkin"
+import { isDescriptor } from "@/lib/face-match"
+import { LIMITS, clientIp, limit } from "@/lib/rate-limit"
 
+// POST /api/checkin/smart
+// { bookingId, passengerId, flightInstanceId, consent: true, descriptor? | useSavedProfile?, saveProfile?, pnr?, lastName? }
+//
+// Binds a live face scan to one traveller on one flight and returns a signed QR pass.
+// Caller must own the booking, or know its PNR and a traveller's last name.
 export async function POST(req: Request) {
+  const blocked = await limit([["face-ip", clientIp(req), LIMITS.faceIp, LIMITS.faceWindow]])
+  if (blocked) return blocked
   try {
-    const body = await req.json()
-    const {
-      bookingId,
-      passengerId,
-      flightInstanceId,
-      pnr,
-      biometricProfileId: providedBioId,
-      faceEmbedding,
-      passengerName: rawPaxName,
-    } = body
+    const body = await req.json().catch(() => ({}))
+    const { bookingId, passengerId, flightInstanceId } = body
+    if (!bookingId || !passengerId || !flightInstanceId) throw new CheckInError("Choose a traveller and a flight to check in.")
+    if (body.consent !== true) throw new CheckInError("DigiYatra check-in needs your consent.")
 
-    if (!pnr || !bookingId) {
-      return NextResponse.json({ error: "Missing required booking identifiers" }, { status: 400 })
+    const booking = await queryOne("select id, pnr, user_id from bookings where id = $1", [bookingId])
+    const user = getUserFromRequest(req)
+    const isOwner = !!(booking && user && booking.user_id === user.userId)
+    const knowsPnr =
+      !!booking?.pnr && typeof body.pnr === "string" && body.pnr.trim().toUpperCase() === booking.pnr &&
+      !!(await queryOne("select 1 from booking_passengers where booking_id = $1 and lower(last_name) = lower($2)", [bookingId, String(body.lastName || "").trim()]))
+    if (!booking || (!isOwner && !knowsPnr)) throw new CheckInError("We couldn't verify this booking. Look it up again with your PNR and last name.", 403)
+
+    let descriptor: number[]
+    if (body.useSavedProfile) {
+      const passenger = await queryOne("select is_primary_contact from booking_passengers where id = $1 and booking_id = $2", [passengerId, bookingId])
+      if (!isOwner || !passenger?.is_primary_contact) throw new CheckInError("A saved face can only be used for the account holder. Please scan this traveller's face.")
+      const saved = await getProfileDescriptor(user!.userId)
+      if (!saved) throw new CheckInError("Your saved face profile isn't available. Please scan again.", 409)
+      descriptor = saved
+    } else {
+      if (!isDescriptor(body.descriptor)) throw new CheckInError("The face scan was incomplete. Please scan again.")
+      descriptor = body.descriptor
     }
 
-    // 1. Fetch booking record
-    const { data: booking, error: bErr } = await supabase
-      .from("bookings")
-      .select("id, pnr, user_id, depart_flight_instance_id")
-      .eq("id", bookingId)
-      .single()
-
-    if (bErr || !booking) {
-      return NextResponse.json({ error: "Booking not found" }, { status: 404 })
-    }
-
-    const targetInstanceId = flightInstanceId || booking.depart_flight_instance_id
-
-    // Fetch passenger, instance, and seat in parallel
-    const [passengersRes, instanceRes, seatRowRes] = await Promise.all([
-      supabase
-        .from("booking_passengers")
-        .select("id, title, first_name, last_name")
-        .eq("booking_id", booking.id),
-      supabase
-        .from("flight_instances")
-        .select("id, travel_date, gate, flights(airline, origin, destination, departure_time)")
-        .eq("id", targetInstanceId)
-        .single(),
-      supabase
-        .from("booking_seats")
-        .select("seat_number")
-        .eq("booking_id", booking.id)
-        .eq("flight_instance_id", targetInstanceId)
-        .maybeSingle(),
-    ])
-
-    const passengers = passengersRes.data
-    const instance: any = instanceRes.data
-    const seatRow = seatRowRes.data
-
-    const pax = (passengers || []).find((p: any) => p.id === passengerId) || passengers?.[0]
-    const passengerName = pax
-      ? `${pax.title ? pax.title + " " : ""}${pax.first_name} ${pax.last_name}`.trim()
-      : rawPaxName || "Traveler"
-
-    const flight: any = Array.isArray(instance?.flights) ? instance?.flights[0] : instance?.flights
-    const airline = flight?.airline || "Navigo Airlines"
-    const flightNumber = deriveFlightNumber(airline, targetInstanceId)
-    const seatNumber = seatRow?.seat_number || "Auto"
-    const gate = instance?.gate || "TBA"
-
-    // 2. Resolve or create Biometric Profile
-    const authUser = getUserFromRequest(req)
-    const userId = booking.user_id || authUser?.userId || "guest-passenger"
-    let bioProfileId = providedBioId
-
-    if (!bioProfileId && userId !== "guest-passenger") {
-      const existingProfile = await getBiometricProfile(userId)
-      if (existingProfile && existingProfile.isActive) {
-        bioProfileId = existingProfile.biometricProfileId
-      } else {
-        const newProfile = await saveBiometricProfile({
-          userId,
-          consentGiven: true,
-          faceEmbedding,
-          seedName: passengerName,
-        })
-        bioProfileId = newProfile.biometricProfileId
-      }
-    }
-
-    if (!bioProfileId) {
-      bioProfileId = `BIO-NVG-${Date.now().toString(36).toUpperCase()}`
-    }
-
-    const checkInId = `CHK-NVG-${crypto.randomUUID().slice(0, 8).toUpperCase()}`
-
-    // 3. Generate Secure Signed Cryptographic QR Token
-    const qrToken = generateSignedQRToken({
-      pnr: booking.pnr,
-      bookingId: booking.id,
-      passengerId: pax?.id || "pax-1",
-      passengerName,
-      flightInstanceId: targetInstanceId,
-      flightNumber,
-      airline,
-      origin: flight?.origin || "DEL",
-      destination: flight?.destination || "BLR",
-      travelDate: instance?.travel_date || new Date().toISOString().split("T")[0],
-      departureTime: flight?.departure_time || "06:00:00",
-      seatNumber,
-      gate,
-      biometricVerified: true,
-      biometricProfileId: bioProfileId,
-      checkInId,
-      validityHours: 72,
-    })
-
-    // 4. Save Smart Check-in Record
-    const checkInRecord = await saveSmartCheckIn({
-      id: crypto.randomUUID(),
-      bookingId: booking.id,
-      passengerId: pax?.id || "pax-1",
-      flightInstanceId: targetInstanceId,
-      userId: booking.user_id || undefined,
-      biometricProfileId: bioProfileId,
-      pnr: booking.pnr,
-      qrToken,
-      status: "registered",
-      issuedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
-      gate,
-      createdAt: new Date().toISOString(),
-    })
-
-    return NextResponse.json({
-      success: true,
-      message: "Navigo Smart Boarding Enabled! Cryptographic gate pass created.",
-      checkInId,
-      qrToken,
-      smartBoardingReady: true,
-      details: {
-        pnr: booking.pnr,
-        passengerName,
-        flightNumber,
-        airline,
-        origin: flight?.origin || "DEL",
-        destination: flight?.destination || "BLR",
-        seatNumber,
-        gate,
-        biometricProfileId: bioProfileId,
-      },
-    })
-  } catch (err: any) {
-    console.error("Smart checkin error:", err)
-    return NextResponse.json({ error: "Failed to complete Smart Check-In" }, { status: 500 })
+    const pass = await issuePass({ bookingId, passengerId, flightInstanceId, method: "digiyatra", descriptor })
+    if (body.saveProfile === true && isOwner && !body.useSavedProfile) await saveBiometricProfile(user!.userId, descriptor)
+    return NextResponse.json({ success: true, ...pass })
+  } catch (err) {
+    if (err instanceof CheckInError) return NextResponse.json({ error: err.message }, { status: err.status })
+    console.error("Smart check-in failed:", err)
+    return NextResponse.json({ error: "Check-in couldn't be completed. Please try again." }, { status: 500 })
   }
 }

@@ -1,382 +1,119 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { useRouter, usePathname } from "next/navigation"
+import Link from "next/link"
+import { usePathname, useRouter } from "next/navigation"
+import { motion } from "framer-motion"
+import { ChevronDown, LogOut, Menu, MessageCircle, ScanFace, Ticket, X, LayoutDashboard, UserRound } from "lucide-react"
+import Logo from "@/components/logo"
+import ThemeToggle from "@/components/theme-toggle"
+import { logout, useSession } from "@/lib/session"
 
-const CURRENCIES = [
-  { code: "INR", symbol: "₹", label: "Indian Rupee" },
-  { code: "USD", symbol: "$", label: "US Dollar" },
-  { code: "EUR", symbol: "€", label: "Euro" },
-  { code: "AED", symbol: "د.إ", label: "UAE Dirham" },
+const LINKS = [
+  { href: "/", label: "Book" },
+  { href: "/my-trips", label: "Trips" },
+  { href: "/check-in", label: "Check-in" },
 ]
-
-let cachedAuthUser: any = null
-let inflightAuthPromise: Promise<any> | null = null
-
-export function clearAuthCache() {
-  cachedAuthUser = null
-  inflightAuthPromise = null
-}
+const openBot = () => window.dispatchEvent(new CustomEvent("open_navibot"))
 
 export default function Navbar() {
-  const router = useRouter()
   const pathname = usePathname()
-
-  const [user, setUser] = useState<any>(cachedAuthUser)
-  const [currency, setCurrency] = useState(CURRENCIES[0])
-  const [currencyOpen, setCurrencyOpen] = useState(false)
-  const [profileOpen, setProfileOpen] = useState(false)
+  const router = useRouter()
+  const { status, user } = useSession()
+  const [menu, setMenu] = useState(false)
+  const [profile, setProfile] = useState(false)
   const [scrolled, setScrolled] = useState(false)
-
-  const currencyRef = useRef<HTMLDivElement>(null)
+  const [hover, setHover] = useState<string | null>(null)
+  const [progress, setProgress] = useState(0)
   const profileRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    const handleScroll = () => {
-      setScrolled(window.scrollY > 15)
+    const onScroll = () => {
+      setScrolled(window.scrollY > 8)
+      const max = document.documentElement.scrollHeight - innerHeight
+      setProgress(max > 0 ? Math.min(1, window.scrollY / max) : 0)
     }
-    handleScroll()
-    window.addEventListener("scroll", handleScroll, { passive: true })
-    return () => window.removeEventListener("scroll", handleScroll)
+    onScroll()
+    window.addEventListener("scroll", onScroll, { passive: true })
+    return () => window.removeEventListener("scroll", onScroll)
   }, [])
-
   useEffect(() => {
-    const token = localStorage.getItem("token")
-    if (!token) {
-      setUser(null)
-      cachedAuthUser = null
-      return
-    }
-
-    if (cachedAuthUser) {
-      setUser(cachedAuthUser)
-      return
-    }
-
-    if (!inflightAuthPromise) {
-      inflightAuthPromise = fetch("/api/auth/me", {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data?.user) {
-            cachedAuthUser = data.user
-            return data.user
-          }
-          return null
-        })
-        .catch(() => null)
-        .finally(() => {
-          inflightAuthPromise = null
-        })
-    }
-
-    inflightAuthPromise.then((u) => {
-      if (u) setUser(u)
-    })
+    const onDown = (e: MouseEvent) => { if (!profileRef.current?.contains(e.target as Node)) setProfile(false) }
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setProfile(false); setMenu(false) } }
+    document.addEventListener("mousedown", onDown)
+    document.addEventListener("keydown", onKey)
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey) }
   }, [])
 
-  // close either dropdown on outside click
-  useEffect(() => {
-    function handleClick(e: MouseEvent) {
-      if (currencyRef.current && !currencyRef.current.contains(e.target as Node)) setCurrencyOpen(false)
-      if (profileRef.current && !profileRef.current.contains(e.target as Node)) setProfileOpen(false)
-    }
-    document.addEventListener("mousedown", handleClick)
-    return () => document.removeEventListener("mousedown", handleClick)
-  }, [])
-
-  const handleLogout = () => {
-    clearAuthCache()
-    localStorage.removeItem("token")
-    router.push("/login")
-  }
-
-  const initials = (user?.name as string | undefined)
-    ?.trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase())
-    .join("") || null
+  const active = (href: string) => (href === "/" ? pathname === "/" || pathname === "/flights" || pathname.startsWith("/checkout") : pathname.startsWith(href) || (href === "/my-trips" && pathname.startsWith("/dashboard")))
+  const initials = user?.name.trim().split(/\s+/).slice(0, 2).map((p) => p[0]?.toUpperCase()).join("")
+  const signOut = () => { logout(); setProfile(false); setMenu(false); router.push("/") }
 
   return (
-    <div className={`fixed top-0 left-0 w-full z-50 transition-all duration-300 ${
-      scrolled
-        ? "bg-[#060B14]/95 backdrop-blur-2xl border-b border-white/[0.12] shadow-[0_12px_40px_rgba(0,0,0,0.45)]"
-        : "bg-[#060B14]/85 backdrop-blur-xl border-b border-white/[0.08] shadow-[0_8px_32px_rgba(0,0,0,0.25)]"
-    }`}>
-      {/* signature accent bar — same blue → gold pairing used across the
-          checkout flow, so the navbar reads as part of the same product
-          instead of a bare dark header. */}
-      <div className="h-[2px] w-full bg-gradient-to-r from-blue-400 via-amber-400 to-amber-300" />
+    <header className="fixed inset-x-0 top-0 z-50 px-2 pt-2 sm:px-4 sm:pt-3 min-[1280px]:px-0">
+      <nav aria-label="Main"
+        className={`relative mx-auto grid h-[64px] max-w-[1248px] grid-cols-[1fr_auto] items-center gap-4 rounded-[22px] border border-line bg-surface/75 px-3 lg:px-6 backdrop-blur-xl backdrop-saturate-150 transition-shadow duration-300 sm:px-4 lg:grid-cols-[1fr_auto_1fr] ${scrolled || menu ? "shadow-[var(--pop-shadow)]" : "shadow-[var(--panel-shadow)]"}`}>
+        <Link href="/" aria-label="Navigo home" className="group w-fit rounded-xl" onClick={() => setMenu(false)}>
+          <span className="inline-block transition-transform duration-500 [transition-timing-function:var(--ease-spring)] group-hover:-rotate-6 group-hover:scale-105"><Logo size={36} tagline={false} /></span>
+        </Link>
 
-      <div className="max-w-7xl mx-auto flex justify-between items-center px-4 sm:px-6 md:px-10 py-2 sm:py-2.5">
+        <div className="hidden items-center lg:flex" onMouseLeave={() => setHover(null)}>
+          {LINKS.map((l) => (
+            <Link key={l.href} href={l.href} aria-current={active(l.href) ? "page" : undefined} onMouseEnter={() => setHover(l.href)}
+              className={`relative rounded-full px-4 py-2 text-[15px] font-semibold transition-colors ${active(l.href) ? "text-white" : "text-muted hover:text-white"}`}>
+              {hover === l.href && <motion.span layoutId="nav-hover" transition={{ type: "spring", duration: 0.35, bounce: 0.15 }} className="absolute inset-0 -z-0 rounded-full bg-white/[0.07]" />}
+              {active(l.href) && <motion.span layoutId="nav-active" transition={{ type: "spring", duration: 0.45, bounce: 0.2 }} className="absolute inset-0 -z-0 rounded-full bg-amber-glow/15 ring-1 ring-amber-glow/40" />}
+              <span className="relative">{l.label}</span>
+            </Link>
+          ))}
+        </div>
 
-        {/* LOGO */}
-        <div
-          onClick={() => router.push("/")}
-          className="flex items-center gap-2.5 sm:gap-3.5 cursor-pointer group shrink-0 btn-tactile"
-        >
-          <div className="relative">
-            <span className="absolute inset-0 rounded-full bg-amber-400/20 blur-lg opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
-            <div className="relative rounded-full ring-1 ring-amber-300/25 group-hover:ring-amber-300/50 transition-all duration-300">
-              <img
-                src="/logo.png"
-                alt="Navigo"
-                className="relative w-11 h-11 sm:w-16 sm:h-16 object-contain transition-transform duration-300 group-hover:scale-105"
-              />
+        <div className="flex items-center justify-end gap-2">
+          <button onClick={openBot} className="group relative hidden h-9 items-center gap-2 overflow-hidden rounded-full p-px text-[13px] font-bold text-ink sm:inline-flex">
+            <span aria-hidden className="absolute inset-[-100%] animate-[spin_4s_linear_infinite] bg-[conic-gradient(from_0deg,#38bdf8,#fbbf24,#38bdf8)] opacity-70 transition-opacity group-hover:opacity-100" />
+            <span className="relative flex h-full items-center gap-2 rounded-full bg-surface px-3.5"><MessageCircle className="h-4 w-4 text-sky-signal" /> Ask NaviBot</span>
+          </button>
+          <ThemeToggle />
+          {status === "user" && user ? (
+            <div ref={profileRef} className="relative">
+              <button onClick={() => setProfile((v) => !v)} aria-expanded={profile} aria-label="Your account" className="flex min-h-11 items-center gap-2.5 rounded-full p-1 pr-2 transition-colors hover:bg-white/[0.06] sm:pr-3">
+                <span className="grid h-9 w-9 place-items-center rounded-full bg-amber-glow text-[13px] font-extrabold text-[#10131c]">{initials}</span>
+                <span className="hidden max-w-32 truncate text-sm font-semibold text-ink sm:block">{user.name.split(" ")[0]}</span>
+                <ChevronDown className={`hidden h-4 w-4 text-muted transition-transform sm:block ${profile ? "rotate-180" : ""}`} />
+              </button>
+              {profile && (
+                <div className="dropdown-animate-in absolute right-0 mt-2 w-60 overflow-hidden rounded-2xl border border-line-strong bg-surface p-1.5 shadow-[var(--pop-shadow)]">
+                  <div className="px-3 py-2.5"><p className="truncate text-sm font-bold text-ink">{user.name}</p><p className="truncate text-[13px] text-muted">{user.email}</p></div>
+                  <div className="my-1 border-t border-line" />
+                  <Link href="/dashboard" onClick={() => setProfile(false)} className="btn btn-ghost btn-sm w-full !justify-start"><LayoutDashboard /> Overview</Link>
+                  <Link href="/account" onClick={() => setProfile(false)} className="btn btn-ghost btn-sm w-full !justify-start"><UserRound /> Account</Link>
+                  <Link href="/my-trips" onClick={() => setProfile(false)} className="btn btn-ghost btn-sm w-full !justify-start"><Ticket /> My trips</Link>
+                  <Link href="/check-in" onClick={() => setProfile(false)} className="btn btn-ghost btn-sm w-full !justify-start"><ScanFace /> Face check-in</Link>
+                  <button onClick={signOut} className="btn btn-ghost btn-sm w-full !justify-start"><LogOut /> Log out</button>
+                </div>
+              )}
             </div>
-          </div>
-
-          <div className="leading-tight">
-            <h1 className="text-lg font-bold tracking-[0.08em] text-white">
-              NAVIGO
-            </h1>
-            <p className="text-[11px] text-amber-300/70 font-medium tracking-wide">
-              Your Travel Partner
-            </p>
-          </div>
+          ) : (
+            <div className={`flex items-center gap-2 ${status === "loading" ? "invisible" : ""}`}>
+              <Link href="/login" className="btn btn-ghost btn-sm hidden sm:inline-flex">Log in</Link>
+              <Link href="/signup" className="btn btn-primary btn-sm">Sign up</Link>
+            </div>
+          )}
+          <button onClick={() => setMenu((v) => !v)} aria-expanded={menu} aria-label={menu ? "Close menu" : "Open menu"} className="btn btn-ghost !px-2.5 lg:hidden">{menu ? <X className="!h-5 !w-5" /> : <Menu className="!h-5 !w-5" />}</button>
         </div>
+        <span aria-hidden className="pointer-events-none absolute inset-x-5 bottom-0 h-[2px] origin-left rounded-full bg-gradient-to-r from-sky-signal via-runway to-amber-glow transition-opacity duration-300" style={{ transform: `scaleX(${progress})`, opacity: scrolled ? 0.9 : 0 }} />
+      </nav>
 
-        {/* CENTER NAV */}
-        <div className="hidden md:flex items-center gap-1 text-sm bg-white/[0.03] border border-white/[0.06] rounded-full px-1.5 py-1.5">
-
-          <button
-            onClick={() => router.push("/")}
-            className={`btn-tactile relative px-4 py-1.5 rounded-full font-medium transition-all duration-200 active:scale-95 ${
-              pathname === "/"
-                ? "text-[#060B14] bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 shadow-[0_2px_12px_rgba(251,191,36,0.35)]"
-                : "text-slate-400 hover:text-white hover:bg-white/[0.05]"
-            }`}
-          >
-            Home
-          </button>
-
-          {/* Direct link to dashboard */}
-          <button
-            onClick={() => router.push("/dashboard")}
-            className={`btn-tactile relative px-4 py-1.5 rounded-full font-medium transition-all duration-200 active:scale-95 ${
-              pathname === "/dashboard"
-                ? "text-[#060B14] bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 shadow-[0_2px_12px_rgba(251,191,36,0.35)]"
-                : "text-slate-400 hover:text-white hover:bg-white/[0.05]"
-            }`}
-          >
-            Dashboard
-          </button>
-
-          <button
-            onClick={() => router.push("/my-trips")}
-            className={`btn-tactile relative px-4 py-1.5 rounded-full font-medium transition-all duration-200 active:scale-95 ${
-              pathname === "/my-trips" || pathname === "/trips"
-                ? "text-[#060B14] bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 shadow-[0_2px_12px_rgba(251,191,36,0.35)]"
-                : "text-slate-400 hover:text-white hover:bg-white/[0.05]"
-            }`}
-          >
-            My Trips
-          </button>
-
-          <button
-            onClick={() => router.push("/check-in")}
-            className={`btn-tactile relative px-3.5 py-1.5 rounded-full font-medium transition-all duration-200 active:scale-95 flex items-center gap-1.5 ${
-              pathname === "/check-in"
-                ? "text-[#060B14] bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 shadow-[0_2px_12px_rgba(251,191,36,0.35)]"
-                : "text-slate-400 hover:text-white hover:bg-white/[0.05]"
-            }`}
-          >
-            <span>Check-In</span>
-            <span className="text-[8.5px] font-mono font-bold bg-amber-400/20 text-amber-300 px-1 py-[0.5px] rounded tracking-wider">
-              FAST
-            </span>
-          </button>
-
-          <button
-            onClick={() => router.push("/flights?origin=DEL&destination=BLR")}
-            className="btn-tactile px-4 py-1.5 rounded-full font-medium text-slate-400 hover:text-white hover:bg-white/[0.05] cursor-pointer transition-all duration-200 active:scale-95"
-          >
-            Deals
-          </button>
-
-          <button
-            onClick={() => {
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(new CustomEvent("open_navibot"))
-              }
-            }}
-            className={`btn-tactile flex items-center gap-1.5 px-4 py-1.5 rounded-full font-medium transition-all duration-200 active:scale-95 ${
-              pathname === "/navibot"
-                ? "text-[#060B14] bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 shadow-[0_2px_12px_rgba(251,191,36,0.35)]"
-                : "text-slate-300 hover:text-white hover:bg-white/[0.05] group"
-            }`}
-          >
-            <span className="text-sm">🤖</span>
-            <span>NaviBot</span>
-            <span className="text-[9px] font-mono font-bold bg-cyan-400/20 text-cyan-300 px-1.5 py-[1px] rounded-full tracking-wide group-hover:bg-cyan-400/30">
-              AI
-            </span>
-          </button>
-
+      {menu && (
+        <div className="dropdown-animate-in pop mx-auto mt-2 max-w-[1248px] rounded-[22px] px-4 pb-6 pt-3 lg:hidden">
+          {LINKS.map((l) => (
+            <Link key={l.href} href={l.href} onClick={() => setMenu(false)} className={`flex min-h-12 items-center rounded-control px-3 text-lg font-bold ${active(l.href) ? "bg-white/[0.06] text-accent" : "text-ink"}`}>{l.label}</Link>
+          ))}
+          <button onClick={() => { setMenu(false); openBot() }} className="flex min-h-12 w-full items-center rounded-control px-3 text-lg font-bold text-ink">Ask NaviBot</button>
+          {status === "guest" && <Link href="/login" onClick={() => setMenu(false)} className="btn btn-quiet mt-3 w-full">Log in</Link>}
+          {status === "user" && <button onClick={signOut} className="btn btn-quiet mt-3 w-full"><LogOut /> Log out</button>}
         </div>
-
-        {/* RIGHT */}
-        <div className="flex items-center gap-3 md:gap-4 shrink-0">
-
-          {/* Currency switcher */}
-          <div className="relative hidden sm:block" ref={currencyRef}>
-            <button
-              onClick={() => setCurrencyOpen((v) => !v)}
-              className={`btn-tactile flex items-center gap-1.5 text-sm px-2.5 py-1.5 rounded-full border transition-all active:scale-95 ${
-                currencyOpen
-                  ? "text-amber-300 border-amber-400/30 bg-amber-400/[0.08]"
-                  : "text-slate-300 border-transparent hover:text-white hover:bg-white/[0.05]"
-              }`}
-            >
-              <span className="font-semibold">{currency.symbol}</span>
-              {currency.code}
-              <svg
-                width="10" height="10" viewBox="0 0 10 10" fill="none"
-                className={`opacity-60 transition-transform duration-200 ${currencyOpen ? "rotate-180" : ""}`}
-              >
-                <path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </button>
-
-            {currencyOpen && (
-              <div className="dropdown-animate-in absolute right-0 mt-2 w-44 bg-gradient-to-b from-[#0D1A2C] to-[#0A1424] border border-white/[0.08] rounded-xl shadow-[0_16px_48px_rgba(0,0,0,0.4)] overflow-hidden py-1.5 z-50">
-                {CURRENCIES.map((c) => (
-                  <button
-                    key={c.code}
-                    onClick={() => { setCurrency(c); setCurrencyOpen(false) }}
-                    className={`w-full flex items-center justify-between px-3.5 py-2 text-sm transition-colors ${
-                      c.code === currency.code
-                        ? "text-amber-300 bg-amber-400/[0.08]"
-                        : "text-slate-300 hover:text-white hover:bg-white/[0.04]"
-                    }`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <span className="font-semibold w-5">{c.symbol}</span>
-                      {c.label}
-                    </span>
-                    {c.code === currency.code && <span aria-hidden>✓</span>}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Theme toggle */}
-          <button
-            aria-label="Toggle theme"
-            className="btn-tactile w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-amber-300 hover:bg-white/[0.05] transition-all active:scale-90"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"
-                stroke="currentColor"
-                strokeWidth="1.7"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
-
-          <div className="w-px h-6 bg-white/[0.08] hidden sm:block" />
-
-          {/* PROFILE */}
-          <div className="relative" ref={profileRef}>
-            <button
-              onClick={() => setProfileOpen((v) => !v)}
-              className="btn-tactile flex items-center gap-2.5 group active:scale-95"
-            >
-              <div
-                className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 transition-all ${
-                  user
-                    ? "bg-gradient-to-br from-amber-300 to-amber-500 text-[#060B14] shadow-[0_0_14px_rgba(251,191,36,0.3)]"
-                    : "bg-white/[0.06] text-slate-500 border border-white/[0.1]"
-                } ${profileOpen ? "ring-2 ring-amber-300/50 ring-offset-2 ring-offset-[#060B14]" : ""}`}
-              >
-                {initials ?? (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                    <path
-                      d="M12 12a4.5 4.5 0 100-9 4.5 4.5 0 000 9zM4 20.5c0-3.6 3.6-6.5 8-6.5s8 2.9 8 6.5"
-                      stroke="currentColor"
-                      strokeWidth="1.7"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                )}
-              </div>
-
-              <div className="hidden md:block leading-tight text-left">
-                <p className="text-sm text-white font-medium">
-                  {user ? `Hi, ${user.name}` : "Guest"}
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  {user ? "My account" : "Sign in"}
-                </p>
-              </div>
-
-              <svg
-                width="10" height="10" viewBox="0 0 10 10" fill="none"
-                className={`hidden md:block opacity-50 text-slate-400 transition-transform duration-200 ${profileOpen ? "rotate-180" : ""}`}
-              >
-                <path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </button>
-
-            {profileOpen && (
-              <div className="dropdown-animate-in absolute right-0 mt-2 w-52 bg-gradient-to-b from-[#0D1A2C] to-[#0A1424] border border-white/[0.08] rounded-xl shadow-[0_16px_48px_rgba(0,0,0,0.4)] overflow-hidden z-50">
-                {user ? (
-                  <>
-                    <div className="px-4 py-3 border-b border-white/[0.06]">
-                      <p className="text-sm text-white font-medium truncate">{user.name}</p>
-                      {user.email && <p className="text-[11px] text-slate-500 truncate mt-0.5">{user.email}</p>}
-                    </div>
-                    <button
-                      onClick={() => { setProfileOpen(false); router.push("/my-trips") }}
-                      className="w-full text-left px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-white/[0.04] transition-colors flex items-center gap-2.5"
-                    >
-                      <span aria-hidden>🧳</span> My Trips
-                    </button>
-                    <button
-                      onClick={() => { setProfileOpen(false); router.push("/account") }}
-                      className="w-full text-left px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-white/[0.04] transition-colors flex items-center gap-2.5"
-                    >
-                      <span aria-hidden>⚙</span> Account Settings
-                    </button>
-                    <div className="border-t border-white/[0.06]" />
-                    <button
-                      onClick={handleLogout}
-                      className="w-full text-left px-4 py-2.5 text-sm text-rose-400 hover:text-rose-300 hover:bg-rose-400/[0.06] transition-colors flex items-center gap-2.5"
-                    >
-                      <span aria-hidden>↪</span> Logout
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    onClick={() => { setProfileOpen(false); router.push("/login") }}
-                    className="w-full text-left px-4 py-3 text-sm text-amber-300 hover:bg-amber-400/[0.08] transition-colors flex items-center gap-2.5"
-                  >
-                    <span aria-hidden>→</span> Sign in
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-        </div>
-
-      </div>
-
-      <style jsx global>{`
-        @keyframes dropdownIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
-        .dropdown-in { animation: dropdownIn 160ms ease-out; }
-        @keyframes navbotPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(34,211,238,0.35); } 50% { box-shadow: 0 0 0 4px rgba(34,211,238,0); } }
-        .navbot-pulse { animation: navbotPulse 2.2s ease-out infinite; }
-        @media (prefers-reduced-motion: reduce) {
-          .dropdown-in, .navbot-pulse { animation: none !important; }
-        }
-      `}</style>
-    </div>
+      )}
+    </header>
   )
 }
