@@ -8,31 +8,32 @@ export const CABIN_LABEL: Record<CabinClass, string> = {
   economy: "Economy", premium_economy: "Premium Economy", business: "Business", first: "First Class",
 }
 
+// Every cabin total is a whole number of rows for its layout (e.g. 3-3 economy = 6 seats a row), so no row is half-built.
 type Config = Record<CabinClass, { layout: string; total: number; price: number }>
 
 const A320: Config = {
   economy: { layout: "3-3", total: 144, price: 0 },
-  premium_economy: { layout: "2-2", total: 18, price: 4500 },
+  premium_economy: { layout: "2-2", total: 20, price: 4500 },
   business: { layout: "2-2", total: 12, price: 9500 },
   first: { layout: "1-1", total: 6, price: 20000 },
 }
 const A380: Config = {
-  economy: { layout: "3-4-3", total: 399, price: 0 },
+  economy: { layout: "3-4-3", total: 400, price: 0 },
   premium_economy: { layout: "2-4-2", total: 56, price: 6000 },
   business: { layout: "1-2-1", total: 76, price: 12000 },
-  first: { layout: "1-1-1", total: 14, price: 28000 },
+  first: { layout: "1-1-1", total: 15, price: 28000 },
 }
 const B777: Config = {
-  economy: { layout: "3-4-3", total: 304, price: 0 },
+  economy: { layout: "3-4-3", total: 310, price: 0 },
   premium_economy: { layout: "2-4-2", total: 24, price: 6000 },
   business: { layout: "2-3-2", total: 42, price: 12000 },
   first: { layout: "1-2-1", total: 8, price: 28000 },
 }
 const B787: Config = {
   economy: { layout: "3-3-3", total: 216, price: 0 },
-  premium_economy: { layout: "2-3-2", total: 20, price: 6000 },
+  premium_economy: { layout: "2-3-2", total: 21, price: 6000 },
   business: { layout: "1-2-1", total: 16, price: 12000 },
-  first: { layout: "1-1-1", total: 4, price: 28000 },
+  first: { layout: "1-1-1", total: 6, price: 28000 },
 }
 
 /** Lowest seat price per cabin across every aircraft type. */

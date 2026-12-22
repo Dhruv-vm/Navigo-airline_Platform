@@ -5,6 +5,7 @@ import { cabinSeatPrice, computeDynamicPrice, explainPrice } from "@/lib/pricing
 import { getSettings } from "@/lib/settings"
 import { dateIST } from "@/lib/flight-utils"
 import { schemaReady } from "@/lib/migrate"
+import { background } from "@/lib/background"
 
 export const FEE_AMOUNT = 450
 export const taxFor = (basePrice: number) => Math.round(basePrice * 0.12)
@@ -107,7 +108,7 @@ export type DayFare = { date: string; price: number | null }
 /** Lowest all-in fare (fare + tax + fee) per day for a route. Read-only: never creates dates. */
 export async function lowestFares(origin: string, destination: string, days: number, from = dateIST()): Promise<DayFare[]> {
   const fares = await lowestFaresRaw(origin, destination, days, from)
-  void recordFareHistory(`${origin}-${destination}`, fares)
+  background("fare history", () => recordFareHistory(`${origin}-${destination}`, fares))
   return fares
 }
 

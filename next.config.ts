@@ -1,5 +1,9 @@
 import type { NextConfig } from "next";
 import path from "path";
+import { fileURLToPath } from "url";
+
+// package.json is "type": "module" (for the Cloudflare build), so __dirname is not defined here.
+const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
 const securityHeaders = [
   {
@@ -54,7 +58,7 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   devIndicators: false,
   turbopack: {
-    root: path.resolve(__dirname),
+    root: projectRoot,
   },
   images: {
     formats: ["image/avif", "image/webp"],

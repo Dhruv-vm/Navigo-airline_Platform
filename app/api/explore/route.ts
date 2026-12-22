@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import { query } from "@/lib/db"
 import { lowestFares } from "@/lib/inventory"
 import { airports } from "@/lib/airports"
+import { background } from "@/lib/background"
 
 const CITY = new Map(airports.map((a) => [a.code, a.city]))
 
@@ -15,7 +16,9 @@ type ExploreRoute = {
 // Keep the last result in memory: serve it instantly, and refresh it in the background once it is a minute old.
 const FRESH_MS = 60_000
 let cache: { at: number; routes: ExploreRoute[] } | null = null
-let refreshing: Promise<ExploreRoute[]> | null = null
+// A promise started by one request can't be awaited by another on Cloudflare Workers, so only the finished
+// value is shared. A timestamp keeps background refreshes to one at a time.
+let refreshStartedAt = 0
 
 async function compute(): Promise<ExploreRoute[]> {
   const booked = await query<{ origin: string; destination: string; n: number }>(
@@ -43,12 +46,15 @@ async function compute(): Promise<ExploreRoute[]> {
   return out.filter((r) => r.price !== null)
 }
 
-/** One computation at a time, however many visitors arrive together. */
-function refresh(): Promise<ExploreRoute[]> {
-  refreshing ??= compute()
-    .then((routes) => { cache = { at: Date.now(), routes }; return routes })
-    .finally(() => { refreshing = null })
-  return refreshing
+async function refresh(): Promise<ExploreRoute[]> {
+  refreshStartedAt = Date.now()
+  try {
+    const routes = await compute()
+    cache = { at: Date.now(), routes }
+    return routes
+  } finally {
+    refreshStartedAt = 0
+  }
 }
 
 // GET /api/explore -> popular routes (most booked first, topped up with featured ones) with live lowest fares
@@ -57,7 +63,7 @@ export async function GET() {
     let routes: ExploreRoute[]
     if (cache) {
       routes = cache.routes
-      if (Date.now() - cache.at > FRESH_MS) void refresh().catch((err) => console.error("Explore refresh failed:", err))
+      if (Date.now() - cache.at > FRESH_MS && Date.now() - refreshStartedAt > 30_000) background("explore refresh", refresh)
     } else {
       routes = await refresh()
     }

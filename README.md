@@ -616,9 +616,21 @@ GitHub Actions (`.github/workflows/ci.yml`) runs type checks, lint, `db:setup`, 
 - Set `RESEND_API_KEY` and a verified `MAIL_FROM`, or no email is sent in production.
 - Scripts still need `'unsafe-inline'` for Next's inline bootstrap and the theme script; moving to nonces would remove it.
 
-## Deployment status
+## Deployment
 
-Navigo is **not deployed**. CI runs on GitHub Actions; there is no hosting configuration yet, so it runs locally only.
+Navigo runs on **Cloudflare Workers** at <https://navigo.vmdportfolio.workers.dev>, built with [vinext](https://github.com/cloudflare/vinext) (the Next.js App Router on Vite). Local development still uses `next dev`.
+
+| Piece | How it works in production |
+|---|---|
+| App | One Worker (`cloudflare.config.ts`), static files from Workers Static Assets, Smart Placement near the database |
+| Database | Neon Postgres through **Hyperdrive** (`navigo-neon`), which keeps warm connections at the edge. `lib/db.ts` opens a short connection per query or transaction on Workers and a pool on Node |
+| Secrets | `JWT_SECRET`, `BIOMETRIC_KEY`, `ADMIN_PASSWORD` (+ `RESEND_API_KEY`, `MAIL_FROM`, `RAZORPAY_KEY_SECRET` when set), uploaded from the git-ignored `.env.cloudflare` |
+| Background work | Emails, fare history and cache refreshes run through `after()` (`lib/background.ts`), so they finish after the response |
+| Staff access | Demo role buttons are off in production; sign in with `ADMIN_PASSWORD` |
+
+**Deploy:** `npm run deploy:cloudflare` (or double-click `Deploy Navigo.command` on the Mac). The first run signs in to Cloudflare, creates the Hyperdrive config and the secrets file, then builds, uploads and checks the live site. Later runs reuse both.
+
+**Preview the Worker locally:** `NAVIGO_HYPERDRIVE_ID=00000000000000000000000000000000 NAVIGO_HYPERDRIVE_DEV_URL=postgresql://user:pass@localhost:5432/navigo npm run build:vinext && npm run start:vinext`, with test secrets in `.dev.vars`.
 
 <a name="current-status-and-roadmap"></a>
 

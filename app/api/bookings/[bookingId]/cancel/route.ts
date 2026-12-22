@@ -4,6 +4,7 @@ import { tx } from "@/lib/db"
 import { applyCancel, loadBooking, quoteCancel } from "@/lib/cancel"
 import { reversePoints } from "@/lib/points"
 import { sendBookingCancelled } from "@/lib/mail"
+import { background } from "@/lib/background"
 
 type Ctx = { params: Promise<{ bookingId: string }> }
 
@@ -37,6 +38,6 @@ export async function POST(req: Request, ctx: Ctx) {
     return true
   })
   if (!done) return NextResponse.json({ error: "This booking was already changed. Refresh My trips." }, { status: 409 })
-  void sendBookingCancelled(r.booking.id, quote.refund).catch(() => {})
+  background("cancel email", () => sendBookingCancelled(r.booking.id, quote.refund))
   return NextResponse.json({ ok: true, refund: quote.refund, fee: quote.fee })
 }

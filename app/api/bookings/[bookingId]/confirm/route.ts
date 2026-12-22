@@ -6,6 +6,7 @@ import { getUserFromRequest } from "@/lib/auth"
 import { sendBookingConfirmed } from "@/lib/mail"
 import { schemaReady } from "@/lib/migrate"
 import { getPoints, maxRedeemable, POINTS_PER_RUPEE, settlePoints } from "@/lib/points"
+import { background } from "@/lib/background"
 
 type PricedAddon = { id: string; title: string; variant: string | null; price: number }
 
@@ -222,7 +223,7 @@ export async function POST(
       }
     }
 
-    void sendBookingConfirmed(bookingId).catch(() => {})
+    background("confirmation email", () => sendBookingConfirmed(bookingId))
     return NextResponse.json({
       bookingId,
       status: CONFIRMED_STATUS,

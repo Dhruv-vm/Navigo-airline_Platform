@@ -14,16 +14,37 @@ types.setTypeParser(types.builtins.TIMESTAMPTZ, (v) => new Date(v).toISOString()
 types.setTypeParser(types.builtins.NUMERIC, Number)
 types.setTypeParser(types.builtins.INT8, Number)
 
+/**
+ * Two runtimes, two connection strategies:
+ *  - Node (next dev / next start): one long-lived pool per process.
+ *  - Cloudflare Workers: a socket can't be shared between requests, so each query or transaction
+ *    opens its own short connection. Through Hyperdrive (the HYPERDRIVE binding) that costs almost
+ *    nothing, because Hyperdrive keeps the real connections to Neon warm at the edge.
+ */
+export const onWorkers = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers"
+
+type WorkerEnv = { HYPERDRIVE?: { connectionString: string }; DATABASE_URL?: string }
+// Cache the loaded module, never a pending promise: on Workers a promise started by one request can't be
+// awaited by another. import() is idempotent, so concurrent first requests just each await it.
+let workerEnv: WorkerEnv | null = null
+async function loadWorkerEnv(): Promise<WorkerEnv> {
+  workerEnv ??= ((await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ "cloudflare:workers")) as { env: WorkerEnv }).env
+  return workerEnv
+}
+
+async function connectionString(): Promise<string> {
+  const env = onWorkers ? await loadWorkerEnv() : {}
+  const s = env.HYPERDRIVE?.connectionString || env.DATABASE_URL || process.env.DATABASE_URL
+  if (!s) throw new Error("DATABASE_URL is not set. Add your Neon connection string to .env.local (see .env.example).")
+  return s
+}
+
 const globalForDb = globalThis as unknown as { navigoPool?: Pool }
 
-function getPool(): Pool {
+async function getPool(): Promise<Pool> {
   if (!globalForDb.navigoPool) {
-    const connectionString = process.env.DATABASE_URL
-    if (!connectionString) {
-      throw new Error("DATABASE_URL is not set. Add your Neon connection string to .env.local (see .env.example).")
-    }
     globalForDb.navigoPool = new Pool({
-      connectionString,
+      connectionString: await connectionString(),
       max: Number(process.env.DB_POOL_MAX) || 20, // enough for bursts; Neon's pooler sits in front
       idleTimeoutMillis: 20_000,
       connectionTimeoutMillis: 15_000, // Neon may need a moment to wake from idle
@@ -33,12 +54,41 @@ function getPool(): Pool {
   return globalForDb.navigoPool
 }
 
+// Workers: one small pool per request. A request may hold at most 6 open sockets, so the pool caps itself at 5
+// and queues the rest (a page pricing many routes at once would otherwise fail to connect). Sockets can't be
+// shared between requests, so vinext's cacheForRequest gives every request its own pool; Hyperdrive keeps the
+// real Neon connections warm, so opening these is cheap.
+type PoolFactory = () => Promise<Pool>
+let requestPool: PoolFactory | null = null
+async function loadRequestPool(): Promise<PoolFactory> {
+  if (!requestPool) {
+    const { cacheForRequest } = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ "vinext/cache")
+    requestPool ??= cacheForRequest(async () => {
+      const pool = new Pool({ connectionString: await connectionString(), max: 5, idleTimeoutMillis: 5_000, connectionTimeoutMillis: 15_000 })
+      pool.on("error", (err) => console.error("[db] idle client error:", err.message))
+      return pool
+    })
+  }
+  return requestPool
+}
+
+async function workerPool(): Promise<Pool> {
+  return (await loadRequestPool())()
+}
+
+/** Socket errors from the Workers runtime can arrive without a message; say what failed. */
+function named(err: unknown): never {
+  if (err instanceof Error && !err.message) err.message = "Database connection failed"
+  throw err
+}
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export type Row = Record<string, any>
 export type DbResult = { data: any; error: { message: string; code?: string } | null }
 
 export async function query<T = Row>(text: string, params: unknown[] = []): Promise<T[]> {
-  const res = await getPool().query(text, params as any[])
+  const pool = onWorkers ? await workerPool() : await getPool()
+  const res = await pool.query(text, params as any[]).catch(named)
   return res.rows as T[]
 }
 
@@ -46,8 +96,7 @@ export async function queryOne<T = Row>(text: string, params: unknown[] = []): P
   return (await query<T>(text, params))[0] ?? null
 }
 
-export async function tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await getPool().connect()
+async function inTransaction<T>(client: PoolClient, fn: (client: PoolClient) => Promise<T>): Promise<T> {
   try {
     await client.query("BEGIN")
     const out = await fn(client)
@@ -56,6 +105,13 @@ export async function tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> 
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {})
     throw err
+  }
+}
+
+export async function tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await (onWorkers ? await workerPool() : await getPool()).connect().catch(named)
+  try {
+    return await inTransaction(client, fn)
   } finally {
     client.release()
   }

@@ -4,6 +4,7 @@
 import { NextResponse } from "next/server"
 import { query } from "@/lib/db"
 import { schemaReady } from "@/lib/migrate"
+import { background } from "@/lib/background"
 
 type Window = { count: number; resetAt: number }
 const memory = new Map<string, Window>()
@@ -36,7 +37,7 @@ export async function allow(key: string, limit: number, windowMs: number): Promi
        returning count, ceil(extract(epoch from (reset_at - now())))::int as retry`,
       [key, String(windowMs)]
     )
-    if (Math.random() < 0.01) void query("delete from rate_limits where reset_at < now() - interval '1 hour'").catch(() => {})
+    if (Math.random() < 0.01) background("rate-limit cleanup", () => query("delete from rate_limits where reset_at < now() - interval '1 hour'"))
     return { ok: Number(row.count) <= limit, retryAfter: Math.max(1, Number(row.retry)) }
   } catch {
     return allowInMemory(key, limit, windowMs)

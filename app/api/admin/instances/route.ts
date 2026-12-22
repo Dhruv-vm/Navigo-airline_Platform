@@ -4,6 +4,7 @@ import { adminRoute, AdminError, audit } from "@/lib/admin-auth"
 import { ensureInstances, getAvailability, MAX_DAYS_AHEAD } from "@/lib/inventory"
 import { dateIST, deriveFlightNumber } from "@/lib/flight-utils"
 import { sendFlightAlert } from "@/lib/mail"
+import { background } from "@/lib/background"
 
 const FLIGHT_STATUSES = ["SCHEDULED", "CHECK_IN_OPEN", "BOARDING", "DELAYED", "DEPARTED", "LANDED", "CANCELLED"]
 const DATE = /^\d{4}-\d{2}-\d{2}$/
@@ -73,7 +74,7 @@ export const PATCH = adminRoute(["instances", "gates"], async (req, admin) => {
   if (!row) throw new AdminError("Flight date not found", 404)
   await audit(admin, status ? "FLIGHT_STATUS" : "GATE_CHANGED", `${row.airline} ${row.origin} → ${row.destination} · ${row.travel_date}`, { status, gate })
   // Travellers hear about delays, cancellations and gate changes by email.
-  if (status === "DELAYED" || status === "CANCELLED") void sendFlightAlert(id, status).catch(() => {})
-  else if (gate) void sendFlightAlert(id, "GATE_CHANGE", `Your new gate is ${String(gate).toUpperCase()}.`).catch(() => {})
+  if (status === "DELAYED" || status === "CANCELLED") background("flight alert", () => sendFlightAlert(id, status))
+  else if (gate) background("gate alert", () => sendFlightAlert(id, "GATE_CHANGE", `Your new gate is ${String(gate).toUpperCase()}.`))
   return NextResponse.json({ status: row.status, gate: row.gate })
 })
